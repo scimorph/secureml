@@ -6,12 +6,11 @@ build:
     python: "3.11"
   jobs:
     post_create_environment:
-      # Install poetry
-      - pip install poetry
-      # Don't use virtualenvs with poetry
-      - poetry config virtualenvs.create false
-      # Explicitly include the dev group
-      - poetry install --with dev
+      # Install uv
+      - pip install uv
+      # Install into the Read the Docs virtualenv (the dev group is included by default);
+      # --inexact keeps pip and uv, which are not in the lockfile
+      - UV_PROJECT_ENVIRONMENT=$READTHEDOCS_VIRTUALENV_PATH uv sync --locked --inexact
 
 # Build documentation in the source/ directory with Sphinx
 sphinx:

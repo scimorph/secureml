@@ -22,7 +22,7 @@ The workflow consists of three main jobs:
 #### 1. Test
 
 - Runs on latest Ubuntu with Python 3.11
-- Sets up Poetry and dependencies
+- Sets up uv and dependencies
 - Performs code quality checks with isort and black
 - Runs static type checking with mypy
 - Executes the full test suite with pytest
@@ -30,7 +30,7 @@ The workflow consists of three main jobs:
 #### 2. Build
 
 - Depends on the successful completion of the test job
-- Builds the Python package using Poetry
+- Builds the Python package using uv
 - Uploads the built artifacts
 - Tests documentation building with Sphinx
 

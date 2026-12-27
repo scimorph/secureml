@@ -19,10 +19,35 @@ try:
         TVAESynthesizer
     )
     from sdv.metadata import Metadata
-    from sdv.constraints import FixedCombinations, Inequality, Unique
+    from sdv.cag import (
+        FixedCombinations,
+        Inequality,
+        SingleTableProgrammableConstraint,
+    )
     SDV_AVAILABLE = True
 except ImportError:
     SDV_AVAILABLE = False
+else:
+    class _UniqueConstraint(SingleTableProgrammableConstraint):
+        """Reject sampled rows that repeat a combination of the given columns.
+
+        SDV 2 removed its built-in ``Unique`` constraint.
+        """
+
+        def __init__(self, column_names: List[str]):
+            self.column_names = column_names
+
+        def transform(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data
+
+        def get_updated_metadata(self, metadata: Any) -> Any:
+            return metadata
+
+        def reverse_transform(self, transformed_data: pd.DataFrame) -> pd.DataFrame:
+            return transformed_data
+
+        def is_valid(self, synthetic_data: pd.DataFrame) -> pd.Series:
+            return ~synthetic_data.duplicated(subset=self.column_names)
 
 
 def generate_synthetic_data(
@@ -887,26 +912,15 @@ def _generate_sdv_synthetic(
         )
     
     # Create SDV metadata
-    metadata = Metadata()
-    metadata.detect_from_dataframe(df)
+    metadata = Metadata.detect_from_dataframes({"table": df})
+    for constraint in constraints or []:
+        if constraint.get("type") == "fixed_combinations":
+            # SDV only accepts categorical columns here, but may detect e.g. "city" as PII
+            for col in constraint.get("column_names", []):
+                if col in df.columns:
+                    metadata.update_column(col, sdtype="categorical")
     
-    # Apply constraints if provided
-    sdv_constraints = []
-    if constraints:
-        # Filter constraints to only include valid columns
-        for constraint in constraints:
-            constraint_type = constraint.get("type")
-            columns = constraint.get("columns", [])
-            if isinstance(columns, str):
-                columns = [columns]
-            # Check if all specified columns exist in df
-            if constraint_type == "unique" and all(col in df.columns for col in columns):
-                sdv_constraints.append({
-                    'constraint_class': 'Unique',
-                    'constraint_parameters': {'column_names': columns}
-                })
-            elif constraint_type == "unique":
-                print(f"Warning: Skipping Unique constraint for {columns}; some columns not found in data.")
+    sdv_constraints = _create_sdv_constraints(constraints or [], df)
     
     # Select and initialize the appropriate synthesizer based on the type
     if synthesizer_type == "copula":
@@ -926,10 +940,10 @@ def _generate_sdv_synthetic(
         synthesizer.add_constraints(sdv_constraints)
     
     # Fit the synthesizer to the data
-    synthesizer.fit(df)
+    synthesizer.fit({"table": df})
     
     # Generate synthetic data
-    synthetic_data = synthesizer.sample(num_samples)
+    synthetic_data = synthesizer.sample(num_samples)["table"]
     
     # Restore sensitive columns with Faker-generated values if anonymized
     if anonymize_fields and faker_replacements:
@@ -999,43 +1013,49 @@ def _preprocess_sensitive_columns(
 def _create_sdv_constraints(
     constraints: List[Dict[str, Any]],
     df: pd.DataFrame,
-) -> List[Dict[str, Any]]:
+) -> List[Any]:
     """
-    Create SDV constraint dictionaries from constraint specifications.
+    Create SDV constraints from constraint specifications.
+    
+    Constraints that refer to columns missing from the data are skipped with a warning.
     
     Args:
         constraints: List of constraint dictionaries
         df: The original dataframe
         
     Returns:
-        List of SDV constraint dictionaries
+        List of SDV constraint objects
     """
-    sdv_constraints = []
+    sdv_constraints: List[Any] = []
     for constraint in constraints:
         constraint_type = constraint.get("type")
         if constraint_type == "unique":
             columns = constraint.get("columns", [])
-            sdv_constraints.append({
-                'constraint_class': 'Unique',
-                'constraint_parameters': {'column_names': columns}
-            })
+            if isinstance(columns, str):
+                columns = [columns]
         elif constraint_type == "fixed_combinations":
-            column_names = constraint.get("column_names", [])
-            sdv_constraints.append({
-                'constraint_class': 'FixedCombinations',
-                'constraint_parameters': {'column_names': column_names}
-            })
+            columns = constraint.get("column_names", [])
         elif constraint_type == "inequality":
-            low_column = constraint.get("low_column")
-            high_column = constraint.get("high_column")
-            if low_column and high_column:
-                sdv_constraints.append({
-                    'constraint_class': 'Inequality',
-                    'constraint_parameters': {
-                        'low_column_name': low_column,
-                        'high_column_name': high_column
-                    }
-                })
+            columns = [constraint.get("low_column"), constraint.get("high_column")]
+        else:
+            print(f"Warning: Skipping unsupported constraint type '{constraint_type}'.")
+            continue
+        
+        if not columns or not all(col in df.columns for col in columns):
+            print(
+                f"Warning: Skipping {constraint_type} constraint for {columns}; "
+                f"some columns not found in data."
+            )
+            continue
+        
+        if constraint_type == "unique":
+            sdv_constraints.append(_UniqueConstraint(columns))
+        elif constraint_type == "fixed_combinations":
+            sdv_constraints.append(FixedCombinations(column_names=columns))
+        else:
+            sdv_constraints.append(
+                Inequality(low_column_name=columns[0], high_column_name=columns[1])
+            )
     return sdv_constraints
 
 

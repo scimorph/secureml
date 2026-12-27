@@ -92,7 +92,7 @@ For development purposes, clone the repository and install in development mode:
 
     git clone https://github.com/scimorph/secureml.git
     cd secureml
-    poetry install
+    uv sync
 
 Verifying Installation
 --------------------
