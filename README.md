@@ -84,23 +84,26 @@ from secureml import anonymize
 
 # Load your dataset
 data = pd.DataFrame({
-    "name": ["John Doe", "Jane Smith", "Bob Johnson"],
-    "age": [32, 45, 28],
-    "email": ["john.doe@example.com", "jane.smith@example.com", "bob.j@example.com"],
-    "ssn": ["123-45-6789", "987-65-4321", "456-78-9012"],
-    "zip_code": ["10001", "94107", "60601"],
-    "income": [75000, 82000, 65000]
+    "name": ["John Doe", "Jane Smith", "Bob Johnson", "Ann Lee"],
+    "email": ["john@example.com", "jane@example.com", "bob@example.com", "ann@example.com"],
+    "age": [32, 45, 38, 41],
+    "zip_code": ["10001", "94107", "10001", "94107"],
+    "income": [75000, 82000, 65000, 91000]
 })
-    
-# Anonymize using k-anonymity
+
+# Remove direct identifiers first: k-anonymity does not change sensitive columns
+data = data.drop(columns=["name", "email"])
+
+# Make every combination of age and zip code appear at least k times
 anonymized_data = anonymize(
     data,
     method="k-anonymity",
     k=2,
-        sensitive_columns=["name", "email", "ssn"]
-    )
-    
-    print(anonymized_data)
+    sensitive_columns=["income"],
+    quasi_identifier_columns=["age", "zip_code"]
+)
+
+print(anonymized_data)
 ```
 
 ### Compliance Checking with Regulation Presets
@@ -151,8 +154,7 @@ from secureml import differentially_private_train
 model = nn.Sequential(
     nn.Linear(10, 64),
     nn.ReLU(),
-    nn.Linear(64, 2),
-    nn.Softmax(dim=1)
+    nn.Linear(64, 2)  # One output per class, without softmax
 )
     
 # Load your dataset

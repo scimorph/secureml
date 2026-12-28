@@ -43,6 +43,11 @@ If no sensitive columns are specified, the function will attempt to automaticall
         # sensitive_columns will be automatically identified
     )
 
+.. warning::
+
+   With ``method="k-anonymity"``, sensitive columns are kept as they are. Columns that are detected automatically, such as
+   names and email addresses, then stay readable. Remove direct identifiers first and set ``sensitive_columns`` yourself.
+
 Advanced Techniques
 ------------------
 
