@@ -216,7 +216,7 @@ class ReportGenerator:
             # Escaping would break quotes and ">" in the style sheet
             "css": Markup(self._get_css()),
             "charts": {},
-            "secureml_version": "0.4.0"
+            "secureml_version": "0.4.1"
         }
         
         # Add logo if provided
@@ -306,7 +306,7 @@ class ReportGenerator:
             # Escaping would break quotes and ">" in the style sheet
             "css": Markup(self._get_css()),
             "charts": {},
-            "secureml_version": "0.4.0"
+            "secureml_version": "0.4.1"
         }
         
         # Add logo if provided
