@@ -202,6 +202,13 @@ SecureML supports secure aggregation to protect client updates:
 Differential Privacy in Federated Learning
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+``epsilon`` is the privacy budget of each client for the whole training, not for a single round. With PyTorch, the noise
+is chosen so that all rounds and local epochs together stay within it, so more rounds mean more noise in each round.
+Clients refuse to train once their budget is used up.
+
+A server started with ``start_federated_server`` tells the clients how many rounds it runs. With any other Flower server,
+pass ``num_rounds`` to ``start_federated_client``; otherwise the client spends the whole budget in the first round.
+
 Add differential privacy to client updates:
 
 .. code-block:: python

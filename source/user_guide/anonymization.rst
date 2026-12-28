@@ -66,8 +66,16 @@ K-anonymity ensures that each combination of quasi-identifier values appears at 
         },
         numeric_generalization_strategy="equal_width",  # Options: "equal_width", "equal_frequency", "mdlp"
         max_generalization_iterations=5,  # Maximum number of generalization iterations
-        suppression_threshold=0.05  # Maximum fraction of records that can be suppressed
+        suppression_threshold=0.05  # Stop generalizing once at most this fraction must be suppressed
     )
+
+If you do not set ``quasi_identifier_columns``, all columns that are not in ``sensitive_columns`` are used. Numbers are
+grouped into ranges, dates into months, years or decades, and other values into groups of rare values. Records that are
+still in groups smaller than ``k`` have these columns replaced by ``[SUPPRESSED]``. If there are fewer than ``k`` such
+records, they are removed.
+
+The columns in ``sensitive_columns`` are **not** changed by this method. Remove direct identifiers such as names and
+email addresses first, or use another method for them.
 
 Pseudonymization
 ^^^^^^^^^^^^^^
