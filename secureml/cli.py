@@ -28,6 +28,8 @@ from secureml.isolated_environments.tf_privacy import (
     is_env_valid
 )
 
+from secureml.anonymization import _DataConverter
+
 # For sensitive column detection in the CLI
 from secureml.synthetic import _identify_sensitive_columns
 
@@ -94,14 +96,21 @@ def k_anonymize(input_file, output_file, sensitive, quasi_id, k, format):
         )
         data = pd.read_csv(input_file)
     
+    missing = [col for col in (*sensitive, *quasi_id) if col not in data.columns]
+    if missing:
+        raise click.ClickException(
+            f"Columns not found in {input_file}: {', '.join(missing)}"
+        )
+    
     click.echo(f"Applying k-anonymity with k={k}...")
     
-    # Apply k-anonymity
-    anonymized_data = anonymize.k_anonymize(
+    # Without --quasi-id, all columns that are not sensitive are quasi-identifiers
+    anonymized_data = anonymize(
         data,
+        method="k-anonymity",
+        k=k,
         sensitive_columns=list(sensitive),
-        quasi_identifiers=list(quasi_id),
-        k=k
+        quasi_identifier_columns=list(quasi_id) or None,
     )
     
     # Save output in the requested format
@@ -110,7 +119,10 @@ def k_anonymize(input_file, output_file, sensitive, quasi_id, k, format):
     elif format == 'json':
         anonymized_data.to_json(output_file, orient='records')
     elif format == 'parquet':
-        anonymized_data.to_parquet(output_file, index=False)
+        # Parquet has one type per column, but "[SUPPRESSED]" can be among numbers
+        _DataConverter._mixed_columns_to_text(anonymized_data).to_parquet(
+            output_file, index=False
+        )
     
     click.echo(f"Anonymized data saved to {output_file}")
 
@@ -185,10 +197,10 @@ def check_compliance_cmd(input_file, regulation, metadata, model_config, output,
     if metadata:
         metadata_path = Path(metadata)
         if metadata_path.suffix in ['.json']:
-            with open(metadata, 'r') as f:
+            with open(metadata, 'r', encoding='utf-8-sig') as f:
                 metadata_dict = json.load(f)
         elif metadata_path.suffix in ['.yaml', '.yml']:
-            with open(metadata, 'r') as f:
+            with open(metadata, 'r', encoding='utf-8-sig') as f:
                 metadata_dict = yaml.safe_load(f)
         else:
             click.echo(f"Unsupported metadata format: {metadata_path.suffix}")
@@ -199,10 +211,10 @@ def check_compliance_cmd(input_file, regulation, metadata, model_config, output,
     if model_config:
         config_path = Path(model_config)
         if config_path.suffix in ['.json']:
-            with open(model_config, 'r') as f:
+            with open(model_config, 'r', encoding='utf-8-sig') as f:
                 model_config_dict = json.load(f)
         elif config_path.suffix in ['.yaml', '.yml']:
-            with open(model_config, 'r') as f:
+            with open(model_config, 'r', encoding='utf-8-sig') as f:
                 model_config_dict = yaml.safe_load(f)
         else:
             click.echo(
@@ -242,6 +254,11 @@ def check_compliance_cmd(input_file, regulation, metadata, model_config, output,
                 click.echo(f"   Recommendation: {issue['recommendation']}")
         else:
             click.echo("No compliance issues found.")
+        if report.warnings:
+            click.echo(f"Warnings: {len(report.warnings)}")
+            for i, warning in enumerate(report.warnings, 1):
+                click.echo(f"{i}. {warning['component']}: {warning['warning']}")
+                click.echo(f"   Recommendation: {warning['recommendation']}")
 
 
 @cli.group()
@@ -378,7 +395,9 @@ def generate_data(
     """Generate synthetic data based on a real dataset.
     
     This command creates synthetic data that has similar statistical properties
-    to the input dataset but doesn't contain any actual sensitive information.
+    to the input dataset. Sensitive columns get invented values. Text columns that
+    are not sensitive keep values from the input, so check which columns were
+    detected, or name them with --sensitive.
     
     Example:
         secureml synthetic generate real_data.csv synthetic_data.csv \\
@@ -419,6 +438,21 @@ def generate_data(
             f"Unsupported input format: {input_path.suffix}. Trying csv format..."
         )
         data = pd.read_csv(input_file)
+    
+    # A misspelled name would leave the real values of that column in the output
+    missing = [col for col in sensitive if col not in data.columns]
+    if missing:
+        raise click.ClickException(
+            f"Columns not found in {input_file}: {', '.join(missing)}"
+        )
+    
+    # Detect here, so that the columns listed below are the ones that were replaced:
+    # detection looks at a random sample and can differ between two calls
+    sensitive_columns = list(sensitive) or _identify_sensitive_columns(
+        data,
+        sample_size=sensitivity_sample_size,
+        confidence_threshold=sensitivity_confidence,
+    )
     
     # Configure sensitivity detection
     sensitivity_detection = {
@@ -464,7 +498,7 @@ def generate_data(
         template=data,
         num_samples=samples,
         method=method,
-        sensitive_columns=list(sensitive) if sensitive else None,
+        sensitive_columns=sensitive_columns,
         sensitivity_detection=sensitivity_detection,
         **method_params
     )
@@ -481,14 +515,9 @@ def generate_data(
     
     # If auto-detection was used, show which columns were detected as sensitive
     if sensitivity_detection["auto_detect"] and not sensitive:
-        detected_cols = _identify_sensitive_columns(
-            data, 
-            sample_size=sensitivity_sample_size,
-            confidence_threshold=sensitivity_confidence
-        )
-        if detected_cols:
+        if sensitive_columns:
             click.echo("\nDetected sensitive columns:")
-            for col in detected_cols:
+            for col in sensitive_columns:
                 click.echo(f"- {col}")
         else:
             click.echo("\nNo sensitive columns were detected with the current confidence threshold.")
@@ -540,6 +569,11 @@ def show_preset(preset_name, field, output):
             # Show a specific field
             from secureml.presets import get_preset_field
             value = get_preset_field(preset_name, field)
+            if value is None:
+                fields = ", ".join(load_preset(preset_name))
+                raise click.ClickException(
+                    f"Preset '{preset_name}' has no field '{field}'. Top-level fields: {fields}"
+                )
             if isinstance(value, (list, dict)):
                 if output:
                     with open(output, 'w') as f:
@@ -549,7 +583,7 @@ def show_preset(preset_name, field, output):
                     click.echo(json.dumps(value, indent=2))
             else:
                 if output:
-                    with open(output, 'w') as f:
+                    with open(output, 'w', encoding='utf-8') as f:
                         f.write(str(value))
                     click.echo(f"Field '{field}' saved to {output}")
                 else:
@@ -563,8 +597,10 @@ def show_preset(preset_name, field, output):
                 click.echo(f"Preset '{preset_name}' saved to {output}")
             else:
                 click.echo(json.dumps(preset, indent=2))
+    except click.ClickException:
+        raise
     except Exception as e:
-        click.echo(f"Error: {str(e)}", err=True)
+        raise click.ClickException(str(e))
 
 
 @cli.group()
@@ -645,12 +681,11 @@ def keys():
 )
 def configure_vault(vault_url, vault_token, vault_path, test_connection):
     """
-    Configure HashiCorp Vault for secure key storage.
+    Check the settings for HashiCorp Vault.
     
-    This command will configure the connection to HashiCorp Vault
-    for secure key storage and management. If you don't specify
-    --vault-url or --vault-token, it will check for SECUREML_VAULT_URL
-    and SECUREML_VAULT_TOKEN environment variables.
+    Use --test-connection to log in to the Vault server. The settings are not
+    saved: set the environment variables SECUREML_VAULT_URL and
+    SECUREML_VAULT_TOKEN to use them in other commands and in your code.
     """
     from secureml.key_management import KeyManager
     
@@ -659,32 +694,29 @@ def configure_vault(vault_url, vault_token, vault_path, test_connection):
         click.echo("No parameters provided. Use --help for usage information.")
         return
     
-    # Initialize key manager
-    try:
-        key_manager = KeyManager(
-            vault_url=vault_url,
-            vault_token=vault_token,
-            vault_path=vault_path,
-            use_env_fallback=True,
-            use_default_fallback=False,
-        )
-        
-        if test_connection:
-            if key_manager.vault_client and key_manager.vault_client.is_authenticated():
-                click.secho("✓ Vault connection successful", fg="green")
-                click.echo(f"  URL: {vault_url}")
-                click.echo(f"  Path: {vault_path}")
-            else:
-                click.secho("✗ Vault connection failed", fg="red")
-                if not vault_url:
-                    click.echo("  Vault URL not provided")
-                if not vault_token:
-                    click.echo("  Vault token not provided")
-        else:
-            click.echo("Vault configuration saved.")
-            click.echo("Use environment variables or the configure_default_key_manager() function to use this configuration in your code.")
-    except Exception as e:
-        click.secho(f"Error configuring Vault: {str(e)}", fg="red")
+    if not test_connection:
+        click.echo("Vault settings received. They are not saved or tested.")
+        click.echo("Use environment variables or the configure_default_key_manager() function to use this configuration in your code.")
+        return
+    
+    key_manager = KeyManager(
+        vault_url=vault_url,
+        vault_token=vault_token,
+        vault_path=vault_path,
+        use_env_fallback=True,
+        use_default_fallback=False,
+    )
+    if key_manager.vault_client is None:
+        message = "Vault connection failed"
+        if not vault_url:
+            message += "\n  Vault URL not provided"
+        if not vault_token:
+            message += "\n  Vault token not provided"
+        raise click.ClickException(message)
+    
+    click.secho("Vault connection successful", fg="green")
+    click.echo(f"  URL: {vault_url}")
+    click.echo(f"  Path: {vault_path}")
 
 
 @keys.command()
@@ -722,7 +754,8 @@ def configure_vault(vault_url, vault_token, vault_path, test_connection):
 @click.option(
     "--encoding",
     "-e",
-    help="Encoding format for the generated key",
+    help="Format in which the key is stored. SecureML only decodes hex: it uses a "
+    "base64 key as text and derives another key from it",
     type=click.Choice(["base64", "hex"]),
     default="hex",
 )
@@ -739,41 +772,37 @@ def generate_key(vault_url, vault_token, vault_path, key_name, length, encoding)
     import base64
     from secureml.key_management import KeyManager
     
-    try:
-        # Generate a secure random key
-        random_key = os.urandom(length)
-        
-        # Format the key according to the requested encoding
-        if encoding == "hex":
-            key_value = random_key.hex()
-        else:  # base64
-            key_value = base64.b64encode(random_key).decode('ascii')
-        
-        # Initialize key manager
-        key_manager = KeyManager(
-            vault_url=vault_url,
-            vault_token=vault_token,
-            vault_path=vault_path,
-            use_env_fallback=True,
-            use_default_fallback=False,
+    # Generate a secure random key
+    random_key = os.urandom(length)
+    
+    # Format the key according to the requested encoding
+    if encoding == "hex":
+        key_value = random_key.hex()
+    else:  # base64
+        key_value = base64.b64encode(random_key).decode('ascii')
+    
+    # Initialize key manager
+    key_manager = KeyManager(
+        vault_url=vault_url,
+        vault_token=vault_token,
+        vault_path=vault_path,
+        use_env_fallback=True,
+        use_default_fallback=False,
+    )
+    if key_manager.vault_client is None:
+        raise click.ClickException(
+            "No connection to Vault\n"
+            "  Use --vault-url and --vault-token options or set\n"
+            "  SECUREML_VAULT_URL and SECUREML_VAULT_TOKEN environment variables"
         )
-        
-        # Store the key in Vault
-        if key_manager.vault_client:
-            success = key_manager.set_secret(key_name, key_value)
-            if success:
-                click.secho(f"✓ Key '{key_name}' generated and stored successfully", fg="green")
-                click.echo(f"  Path: {vault_path}/data/{key_name}")
-                click.echo(f"  Length: {length} bytes")
-                click.echo(f"  Encoding: {encoding}")
-            else:
-                click.secho(f"✗ Failed to store key in Vault", fg="red")
-        else:
-            click.secho("✗ Vault connection not configured", fg="red")
-            click.echo("  Use --vault-url and --vault-token options or set")
-            click.echo("  SECUREML_VAULT_URL and SECUREML_VAULT_TOKEN environment variables")
-    except Exception as e:
-        click.secho(f"Error generating key: {str(e)}", fg="red")
+    
+    # Store the key in Vault
+    if not key_manager.set_secret(key_name, key_value):
+        raise click.ClickException("Failed to store key in Vault")
+    click.secho(f"Key '{key_name}' generated and stored successfully", fg="green")
+    click.echo(f"  Path: {vault_path}/data/{key_name}")
+    click.echo(f"  Length: {length} bytes")
+    click.echo(f"  Encoding: {encoding}")
 
 
 @keys.command()
@@ -808,38 +837,46 @@ def generate_key(vault_url, vault_token, vault_path, key_name, length, encoding)
     type=click.Choice(["base64", "hex"]),
     default="hex",
 )
-def get_key(vault_url, vault_token, vault_path, key_name, encoding):
+@click.option(
+    "--length",
+    "-l",
+    help="Length of the key in bytes. If the stored key has another length, "
+    "a key of this length is derived from it",
+    default=32,
+    type=int,
+)
+def get_key(vault_url, vault_token, vault_path, key_name, encoding, length):
     """
     Retrieve an encryption key from Vault.
     
     This command retrieves a key from HashiCorp Vault for use
     in encryption, pseudonymization, or other security operations.
+    Without a connection to Vault, or if Vault does not have the key, it
+    uses the environment variable SECUREML_<KEY NAME>.
     """
     from secureml.key_management import KeyManager
     
+    # Initialize key manager
+    key_manager = KeyManager(
+        vault_url=vault_url,
+        vault_token=vault_token,
+        vault_path=vault_path,
+        use_env_fallback=True,
+        use_default_fallback=False,
+    )
+    if key_manager.vault_client is None:
+        click.echo("Note: no connection to Vault, using environment variables", err=True)
+    
+    # Retrieve the key
     try:
-        # Initialize key manager
-        key_manager = KeyManager(
-            vault_url=vault_url,
-            vault_token=vault_token,
-            vault_path=vault_path,
-            use_env_fallback=True,
-            use_default_fallback=False,
+        key = key_manager.get_encryption_key(
+            key_name=key_name, key_bytes=length, encoding=encoding
         )
-        
-        # Retrieve the key
-        try:
-            key = key_manager.get_encryption_key(key_name=key_name, encoding=encoding)
-            if key:
-                click.secho(f"✓ Key '{key_name}' retrieved successfully", fg="green")
-                click.echo(f"  Key: {key}")
-                click.echo(f"  Encoding: {encoding}")
-            else:
-                click.secho(f"✗ Key '{key_name}' not found", fg="red")
-        except ValueError as e:
-            click.secho(f"✗ {str(e)}", fg="red")
-    except Exception as e:
-        click.secho(f"Error retrieving key: {str(e)}", fg="red")
+    except ValueError as e:
+        raise click.ClickException(str(e))
+    click.secho(f"Key '{key_name}' retrieved successfully", fg="green")
+    click.echo(f"  Key: {key}")
+    click.echo(f"  Encoding: {encoding}")
 
 
 if __name__ == "__main__":

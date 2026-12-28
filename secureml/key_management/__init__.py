@@ -177,14 +177,21 @@ class KeyManager:
         
         Args:
             key_name: Name of the key to retrieve
-            key_bytes: Number of bytes for the key (if generating a default)
+            key_bytes: Length of the key in bytes. A secret of another length is
+                hashed with SHA-256 to fit, which gives at most 32 bytes
             encoding: Output encoding ('bytes', 'hex', or 'base64')
             
         Returns:
             The encryption key in the requested encoding
+            
+        Raises:
+            ValueError: If the secret is missing or empty, if it cannot give
+                key_bytes bytes, or if the encoding is not supported
         """
         # Get raw key material
         key_material = self.get_secret(key_name)
+        if key_material is None or key_material in ("", b""):
+            raise ValueError(f"Secret {key_name} is empty and cannot be used as a key")
         
         # If it's a string, convert to bytes
         if isinstance(key_material, str):
@@ -204,6 +211,11 @@ class KeyManager:
             
         # Ensure key is the right length by hashing if necessary
         if len(key) != key_bytes:
+            if key_bytes > hashlib.sha256().digest_size:
+                raise ValueError(
+                    f"Secret {key_name} has {len(key)} bytes, not {key_bytes}. "
+                    "Keys longer than 32 bytes need a secret of exactly that length"
+                )
             key = hashlib.sha256(key).digest()[:key_bytes]
             
         # Return in the requested encoding
@@ -252,11 +264,17 @@ class KeyManager:
         Args:
             base_key: The base key to derive from
             purpose: A string describing the key's purpose
-            key_bytes: Length of the derived key in bytes
+            key_bytes: Length of the derived key in bytes, at most 32
             
         Returns:
             The derived key as bytes
+            
+        Raises:
+            ValueError: If key_bytes is more than 32
         """
+        if key_bytes > hashlib.sha256().digest_size:
+            raise ValueError("derive_key can give at most 32 bytes")
+        
         if isinstance(base_key, str):
             base_key = base_key.encode('utf-8')
             
@@ -314,7 +332,7 @@ def get_encryption_key(
     
     Args:
         key_name: Name of the key to retrieve
-        key_bytes: Number of bytes for the key (if generating a default)
+        key_bytes: Length of the key in bytes (see KeyManager.get_encryption_key)
         encoding: Output encoding ('bytes', 'hex', or 'base64')
         
     Returns:

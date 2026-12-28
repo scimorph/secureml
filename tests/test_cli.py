@@ -55,8 +55,8 @@ class TestCLI(unittest.TestCase):
     @patch("secureml.cli.anonymize")
     def test_anonymization_k_anonymize(self, mock_anonymize):
         """Test the k-anonymize command."""
-        # Mock the k_anonymize function to return a DataFrame
-        mock_anonymize.k_anonymize.return_value = pd.DataFrame({
+        # Mock the anonymize function to return a DataFrame
+        mock_anonymize.return_value = pd.DataFrame({
             "name": ["ANONYMIZED", "ANONYMIZED"],
             "email": ["ANONYMIZED", "ANONYMIZED"],
             "age": [35, 28],
@@ -82,10 +82,10 @@ class TestCLI(unittest.TestCase):
         # Check the command succeeded
         self.assertEqual(result.exit_code, 0)
         
-        # Check that k_anonymize was called with the correct arguments
-        mock_anonymize.k_anonymize.assert_called_once()
-        args, kwargs = mock_anonymize.k_anonymize.call_args
-        self.assertEqual(kwargs["quasi_identifiers"], ["age"])
+        # Check that anonymize was called with the correct arguments
+        mock_anonymize.assert_called_once()
+        args, kwargs = mock_anonymize.call_args
+        self.assertEqual(kwargs["quasi_identifier_columns"], ["age"])
         self.assertEqual(kwargs["sensitive_columns"], ["income"])
         self.assertEqual(kwargs["k"], 2)
     
@@ -262,8 +262,8 @@ def test_anonymization_output_formats(
     mock_anonymize, runner, temp_csv, tmp_path, output_format
 ):
     """Test anonymization with different output formats."""
-    # Mock the k_anonymize function
-    mock_anonymize.k_anonymize.return_value = pd.DataFrame({
+    # Mock the anonymize function
+    mock_anonymize.return_value = pd.DataFrame({
         "name": ["ANON1", "ANON2", "ANON3"],
         "age": [30, 30, 40]
     })

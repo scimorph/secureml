@@ -11,8 +11,11 @@ import datetime
 from typing import Any, Dict, List, Optional, Union
 import pandas as pd
 import jinja2
+from markupsafe import Markup
 import base64
-import matplotlib.pyplot as plt
+import matplotlib
+# Not pyplot: it can need a display and is not made for use in threads
+from matplotlib.figure import Figure
 from io import BytesIO
 from pathlib import Path
 
@@ -67,6 +70,7 @@ class ReportGenerator:
     
     def _create_default_templates(self) -> None:
         """Create default report templates if they don't exist."""
+        os.makedirs(self.templates_dir, exist_ok=True)
         compliance_template_path = os.path.join(self.templates_dir, "compliance_report.html")
         audit_template_path = os.path.join(self.templates_dir, "audit_report.html")
         css_path = os.path.join(self.templates_dir, "report_style.css")
@@ -181,7 +185,7 @@ class ReportGenerator:
         <html>
         <head>
             <meta charset="UTF-8">
-            <title>Compliance Report - {{ report.regulation }}</title>
+            <title>{{ title or "Compliance Report" }} - {{ report.regulation }}</title>
             <style>
                 {{ css }}
             </style>
@@ -189,7 +193,7 @@ class ReportGenerator:
         <body>
             <div class="report-header">
                 <div>
-                    <h1>Compliance Report</h1>
+                    <h1>{{ title or "Compliance Report" }}</h1>
                     <p>Regulation: {{ report.regulation }}</p>
                     <p>Generated: {{ generation_time }}</p>
                 </div>
@@ -370,7 +374,7 @@ class ReportGenerator:
         
         css_path = os.path.join(self.templates_dir, "report_style.css")
         if os.path.exists(css_path):
-            with open(css_path, "r") as f:
+            with open(css_path, "r", encoding="utf-8") as f:
                 return f.read()
         
         return ""
@@ -397,20 +401,21 @@ class ReportGenerator:
                     severity_counts[severity] += 1
             
             # Create a pie chart
-            plt.figure(figsize=(8, 5))
-            colors = ['#dc3545', '#fd7e14', '#6c757d']
+            severity_colors = {"high": '#dc3545', "medium": '#fd7e14', "low": '#6c757d'}
+            colors = [severity_colors[k] for k, v in severity_counts.items() if v > 0]
             labels = [f"{k.capitalize()} ({v})" for k, v in severity_counts.items() if v > 0]
             sizes = [v for k, v in severity_counts.items() if v > 0]
             
             if sizes:  # Only create the chart if there's data
-                plt.pie(sizes, labels=labels, colors=colors, autopct='%1.1f%%', startangle=140)
-                plt.axis('equal')
-                plt.title('Issues by Severity')
+                figure = Figure(figsize=(8, 5))
+                axes = figure.subplots()
+                axes.pie(sizes, labels=labels, colors=colors, autopct='%1.1f%%', startangle=140)
+                axes.axis('equal')
+                axes.set_title('Issues by Severity')
                 
                 # Convert to base64
                 buffer = BytesIO()
-                plt.savefig(buffer, format='png')
-                plt.close()
+                figure.savefig(buffer, format='png')
                 buffer.seek(0)
                 charts["issues_by_severity_base64"] = base64.b64encode(buffer.read()).decode('utf-8')
         
@@ -436,21 +441,39 @@ class ReportGenerator:
                 event_types[event_type] = event_types.get(event_type, 0) + 1
             
             # Create a bar chart
-            plt.figure(figsize=(10, 6))
-            colors = plt.cm.tab10.colors
-            plt.bar(event_types.keys(), event_types.values(), color=colors[:len(event_types)])
-            plt.xticks(rotation=45, ha="right")
-            plt.title('Events by Type')
-            plt.tight_layout()
+            figure = Figure(figsize=(10, 6))
+            axes = figure.subplots()
+            colors = matplotlib.colormaps["tab10"].colors
+            axes.bar(event_types.keys(), event_types.values(), color=colors[:len(event_types)])
+            for label in axes.get_xticklabels():
+                label.set(rotation=45, ha="right")
+            axes.set_title('Events by Type')
+            figure.tight_layout()
             
             # Convert to base64
             buffer = BytesIO()
-            plt.savefig(buffer, format='png')
-            plt.close()
+            figure.savefig(buffer, format='png')
             buffer.seek(0)
             charts["events_by_type_base64"] = base64.b64encode(buffer.read()).decode('utf-8')
         
         return charts
+    
+    def _write_output(self, html: str, output_file: str) -> None:
+        """Write a rendered report as HTML, or as PDF if the file name ends with .pdf."""
+        if not output_file.endswith(".pdf"):
+            with open(output_file, "w", encoding="utf-8") as f:
+                f.write(html)
+            return
+        
+        try:
+            from weasyprint import HTML
+        except ImportError:
+            raise ImportError(
+                "WeasyPrint is required for PDF generation. "
+                "Install it with: pip install weasyprint"
+            )
+        # Relative links in custom templates are relative to the report
+        HTML(string=html, base_url=os.path.dirname(os.path.abspath(output_file))).write_pdf(output_file)
     
     def generate_compliance_report(
         self,
@@ -480,7 +503,9 @@ class ReportGenerator:
         context = {
             "report": report,
             "generation_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "css": self._get_css(),
+            # Escaping would break quotes and ">" in the style sheet
+            "css": Markup(self._get_css()),
+            "charts": {},
             "secureml_version": "0.4.0"
         }
         
@@ -501,31 +526,7 @@ class ReportGenerator:
         # Render the template
         html = template.render(**context)
         
-        # Write the output
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(html)
-        
-        # Convert to PDF if output is PDF
-        if output_file.endswith(".pdf"):
-            try:
-                from weasyprint import HTML
-                pdf_file = output_file
-                html_file = output_file.replace(".pdf", ".html")
-                
-                # Write the HTML first
-                with open(html_file, "w", encoding="utf-8") as f:
-                    f.write(html)
-                
-                # Convert to PDF
-                HTML(html_file).write_pdf(pdf_file)
-                
-                # Remove the temporary HTML file
-                os.remove(html_file)
-            except ImportError:
-                raise ImportError(
-                    "WeasyPrint is required for PDF generation. "
-                    "Install it with: pip install weasyprint"
-                )
+        self._write_output(html, output_file)
         
         return output_file
     
@@ -592,7 +593,9 @@ class ReportGenerator:
             "title": title,
             "metadata": metadata,
             "generation_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "css": self._get_css(),
+            # Escaping would break quotes and ">" in the style sheet
+            "css": Markup(self._get_css()),
+            "charts": {},
             "secureml_version": "0.4.0"
         }
         
@@ -613,31 +616,7 @@ class ReportGenerator:
         # Render the template
         html = template.render(**context)
         
-        # Write the output
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(html)
-        
-        # Convert to PDF if output is PDF
-        if output_file.endswith(".pdf"):
-            try:
-                from weasyprint import HTML
-                pdf_file = output_file
-                html_file = output_file.replace(".pdf", ".html")
-                
-                # Write the HTML first
-                with open(html_file, "w", encoding="utf-8") as f:
-                    f.write(html)
-                
-                # Convert to PDF
-                HTML(html_file).write_pdf(pdf_file)
-                
-                # Remove the temporary HTML file
-                os.remove(html_file)
-            except ImportError:
-                raise ImportError(
-                    "WeasyPrint is required for PDF generation. "
-                    "Install it with: pip install weasyprint"
-                )
+        self._write_output(html, output_file)
         
         return output_file
 

@@ -7,6 +7,7 @@ comply with privacy regulations like GDPR, CCPA, HIPAA, or LGPD.
 
 from typing import Any, Dict, List, Optional, Union
 import re
+import unicodedata
 
 import pandas as pd
 import spacy
@@ -160,6 +161,20 @@ class ComplianceReport:
             "warnings_count": len(self.warnings),
             "passed_checks_count": len(self.passed_checks),
             "compliant": not self.has_issues(),
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        """
+        Get the whole report as a dictionary, e.g. to save it as JSON.
+
+        Returns:
+            The summary information and the lists of issues, warnings and passed checks
+        """
+        return {
+            **self.summary(),
+            "issues": self.issues,
+            "warnings": self.warnings,
+            "passed_checks": self.passed_checks,
         }
 
     def __str__(self) -> str:
@@ -771,6 +786,26 @@ def _check_lgpd_compliance(
             report.add_passed_check("Data Protection Officer has been appointed")
 
 
+def _fold(text: str) -> str:
+    """Lowercase a text and remove its accents, as column names often omit them."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(char for char in decomposed if not unicodedata.combining(char)).lower()
+
+
+# Terms that occur inside ordinary words, such as "age" in "message" and "ip" in "description"
+_WHOLE_WORD_TERMS = {"age", "ip", "rg"}
+
+
+def _name_contains(column: str, term: str) -> bool:
+    """Check whether a column name contains a term; ambiguous terms must be whole words."""
+    # "clientIp" and "client ip" become "_client_ip_"
+    separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", column)
+    words = "_" + "_".join(re.findall(r"[^\W_]+", _fold(separated))) + "_"
+    if term in _WHOLE_WORD_TERMS:
+        return f"_{term}_" in words
+    return term in _fold(column) or term in words
+
+
 def identify_personal_data(
     data: pd.DataFrame, 
     max_samples: int = 100,
@@ -809,9 +844,15 @@ def identify_personal_data(
     }
     
     # 1. Check column names
+    personal_identifiers = [_fold(identifier) for identifier in personal_identifiers]
+    sensitive_categories = [_fold(category) for category in sensitive_categories]
     for col in data.columns:
-        col_lower = col.lower()
-        if any(pattern in col_lower for pattern in personal_identifiers):
+        col_lower = _fold(col)
+        # Sensitive categories match whole words, so that "race" does not match "trace_id"
+        col_words = "_" + "_".join(re.findall(r"[^\W_]+", col_lower)) + "_"
+        if any(_name_contains(col, pattern) for pattern in personal_identifiers) or any(
+            f"_{category}_" in col_words for category in sensitive_categories
+        ):
             result["columns"].append(col)
     
     # 2. Analyze text content using SpaCy NER
@@ -858,7 +899,8 @@ def identify_personal_data(
                     "email": r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
                     "phone": r'\b(\+\d{1,3}[\s-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b',
                     "ssn": r'\b\d{3}[-\s]?\d{2}[-\s]?\d{4}\b',
-                    "credit_card": r'\b(?:\d{4}[-\s]?){3}\d{4}\b|\b\d{16}\b'
+                    "credit_card": r'\b(?:\d{4}[-\s]?){3}\d{4}\b|\b\d{16}\b',
+                    "cpf": r'\b\d{3}\.\d{3}\.\d{3}-\d{2}\b',  # Brazilian taxpayer number
                 }
                 
                 for pattern_name, regex in patterns.items():
@@ -877,6 +919,30 @@ def identify_personal_data(
     result["content_findings"] = list(result["content_findings"])
     
     return result
+
+
+# The HIPAA preset names categories of identifiers, such as "medical_record_numbers".
+# These are the terms to look for in column names; "_" at both ends means a whole word.
+_PHI_COLUMN_TERMS: Dict[str, List[str]] = {
+    "names": ["name"],
+    "addresses": ["address", "street", "_city_", "_county_", "_zip_", "zipcode", "postal", "postcode"],
+    "dates_related_to_individual": ["_date_", "_dob_", "birthdate", "birthday"],
+    "telephone_numbers": ["phone", "_mobile_"],
+    "fax_numbers": ["_fax_"],
+    "email_addresses": ["email", "e_mail"],
+    "ssn": ["social_security"],
+    "medical_record_numbers": ["medical_record", "_mrn_"],
+    "health_plan_beneficiary_numbers": ["beneficiary", "health_plan", "insurance_id", "insurance_number"],
+    "account_numbers": ["account_n", "account_id"],
+    "certificate_or_license_numbers": ["license", "licence", "certificate"],
+    "vehicle_identifiers": ["vehicle", "_vin_"],
+    "device_identifiers": ["device_id", "device_serial", "serial_number"],
+    "web_urls": ["_url_"],
+    "ip_addresses": ["_ip_"],
+    "biometric_identifiers": ["biometric", "fingerprint"],
+    "full_face_photos": ["photo"],
+    "any_other_unique_identifying_number_or_code": ["patient_id", "patient_number", "passport", "national_id"],
+}
 
 
 def identify_phi(
@@ -909,9 +975,11 @@ def identify_phi(
     }
     
     # 1. Check column names
+    terms = list(phi_identifiers)
+    for identifier in phi_identifiers:
+        terms.extend(_PHI_COLUMN_TERMS.get(identifier, []))
     for col in data.columns:
-        col_lower = col.lower()
-        if any(pattern in col_lower for pattern in phi_identifiers):
+        if any(_name_contains(col, term) for term in terms):
             result["columns"].append(col)
     
     # 2. Analyze text content using SpaCy
@@ -977,7 +1045,11 @@ def identify_phi(
                     "mrn": r'\b(MR|MRN)[-\s]?\d{5,10}\b',  # Medical Record Number
                     "date": r'\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b',  # Date
                     "npi": r'\b\d{10}\b',  # National Provider Identifier
-                    "icd10": r'\b[A-Z]\d{2}(\.\d{1,2})?\b'  # ICD-10 code
+                    "icd10": r'\b[A-Z]\d{2}(\.\d{1,2})?\b',  # ICD-10 code
+                    # Direct identifiers under HIPAA, same patterns as for personal data
+                    "email": r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
+                    "phone": r'\b(\+\d{1,3}[\s-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b',
+                    "ssn": r'\b\d{3}[-\s]?\d{2}[-\s]?\d{4}\b',
                 }
                 
                 for pattern_name, regex in patterns.items():
@@ -1223,6 +1295,20 @@ class ComplianceAuditor:
                 model_config=full_model_config,
                 regulation=self.regulation
             )
+            
+            # The check also reports on the empty dataset. Leave that out, or the report
+            # of the model would say that no personal data was found.
+            dataset_report = check_compliance(data=empty_df, regulation=self.regulation)
+            for name in ("issues", "warnings", "passed_checks"):
+                dataset_results = getattr(dataset_report, name)
+                model_results = [r for r in getattr(report, name) if r not in dataset_results]
+                setattr(report, name, model_results)
+            if not (report.issues or report.warnings or report.passed_checks):
+                report.add_warning(
+                    component="Model",
+                    warning=f"The model was not checked: no automatic checks apply for {self.regulation}",
+                    recommendation="Review the model manually",
+                )
             
             # Log the results
             audit.log_compliance_check(
