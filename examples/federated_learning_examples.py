@@ -1,6 +1,24 @@
-import numpy as np
-import pandas as pd
+"""
+Federated learning examples: PyTorch, TensorFlow, differential privacy, weight update
+strategies, and the code for a real server with clients.
+
+Run:  python examples/federated_learning_examples.py
+Optional: TensorFlow, for example 2. Without it, that example is skipped.
+
+All clients are simulated on this computer with generated data. Smaller examples about single
+topics are in the folder examples/federated.
+"""
+
+import logging
+import tempfile
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")  # draw the chart without a window
+
 import matplotlib.pyplot as plt
+import numpy as np
 from sklearn.datasets import make_classification, make_regression
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import train_test_split
@@ -8,18 +26,21 @@ from sklearn.model_selection import train_test_split
 # For PyTorch examples
 import torch
 import torch.nn as nn
-import torch.optim as optim
 
 # For TensorFlow examples
-import tensorflow as tf
+try:
+    import tensorflow as tf
+except ImportError:
+    tf = None
 
 # Import SecureML federated learning components
-from secureml.federated import (
-    train_federated,
-    start_federated_server,
-    start_federated_client,
-    FederatedConfig
-)
+from secureml import federated
+from secureml.federated import FederatedConfig, train_federated
+
+# With Ray installed, every simulation would start one worker process per CPU. Simulating the
+# clients one after the other in this process gives equivalent results and is much faster here.
+federated._HAS_RAY = False
+
 
 # Create a colorful print header for examples
 def print_header(title):
@@ -40,14 +61,16 @@ def example_federated_pytorch():
     
     # Create synthetic dataset
     X, y = make_classification(
-        n_samples=1000, 
+        n_samples=1200, 
         n_features=20, 
         n_informative=10, 
         n_classes=2, 
         random_state=42
     )
+    # The test data must come from the same call: another random_state is another problem
+    X, X_test, y, y_test = train_test_split(X, y, test_size=200, random_state=42)
     
-    # Scale features
+    # Scale features. Real clients would have to agree on the scaling without pooling their data.
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
     
@@ -104,19 +127,12 @@ def example_federated_pytorch():
         batch_size=32,
         learning_rate=0.01,
         epochs=2,  # Local epochs per round
-        verbose=True
+        loss_fn=nn.BCELoss()  # For one output with a sigmoid. The default needs one output per class
     )
     
     print("Federated training completed successfully.")
     
     # Test the trained model
-    X_test, y_test = make_classification(
-        n_samples=200, 
-        n_features=20, 
-        n_informative=10,
-        n_classes=2, 
-        random_state=43
-    )
     X_test_scaled = scaler.transform(X_test)
     
     # Evaluate the model
@@ -128,6 +144,7 @@ def example_federated_pytorch():
         
     accuracy = np.mean(predicted == y_test)
     print(f"Test accuracy: {accuracy:.4f}")
+    assert accuracy > 0.8
     
     return trained_model
 
@@ -140,22 +157,24 @@ def example_federated_tensorflow():
     """
     print_header("Example 2: Federated Learning with TensorFlow")
     
+    if tf is None:
+        print("Skipped: TensorFlow is not installed.")
+        return None
+    
     # Create synthetic dataset
     X, y = make_classification(
-        n_samples=1000, 
+        n_samples=1200, 
         n_features=20, 
         n_informative=10,
         n_classes=3,  # Multi-class classification
         n_clusters_per_class=2,
         random_state=42
     )
+    X, X_test, y, y_test = train_test_split(X, y, test_size=200, random_state=42)
     
     # Scale features
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
-    
-    # One-hot encode the labels for multi-class classification
-    y_onehot = tf.keras.utils.to_categorical(y)
     
     # Define a TensorFlow model
     model = tf.keras.Sequential([
@@ -164,12 +183,8 @@ def example_federated_tensorflow():
         tf.keras.layers.Dense(3, activation='softmax')  # 3 classes
     ])
     
-    # Compile the model
-    model.compile(
-        optimizer='adam',
-        loss='categorical_crossentropy',
-        metrics=['accuracy']
-    )
+    # There is no need to compile the model. Every client does that, by default with
+    # sparse_categorical_crossentropy, which expects class numbers and not one-hot labels.
     
     # Simulate 4 clients by splitting the data
     def get_client_data():
@@ -179,14 +194,10 @@ def example_federated_tensorflow():
         # Create client datasets
         client_data = {}
         for i, indices in enumerate(splits):
-            # For TensorFlow, we need to concatenate features and one-hot encoded labels
+            # Combine features and class numbers into one array for each client
             client_X = X_scaled[indices]
-            client_y = y_onehot[indices]
-            
-            # For the federated learning function, we'll convert back to regular labels
-            # because the function handles one-hot encoding internally
-            client_labels = np.argmax(client_y, axis=1).reshape(-1, 1)
-            client_data[f"client-{i+1}"] = np.hstack((client_X, client_labels))
+            client_y = y[indices].reshape(-1, 1)
+            client_data[f"client-{i+1}"] = np.hstack((client_X, client_y))
             
         return client_data
     
@@ -206,30 +217,14 @@ def example_federated_tensorflow():
         config=config,
         framework="tensorflow",
         batch_size=32,
-        epochs=3,  # Local epochs per round
-        verbose=True
+        epochs=3  # Local epochs per round
     )
     
     print("Federated training completed successfully.")
     
     # Test the trained model
-    X_test, y_test = make_classification(
-        n_samples=200, 
-        n_features=20, 
-        n_informative=10,
-        n_classes=3,
-        n_clusters_per_class=2,
-        random_state=43
-    )
-    X_test_scaled = scaler.transform(X_test)
-    
-    # Evaluate the model
-    loss, accuracy = trained_model.evaluate(
-        X_test_scaled, 
-        tf.keras.utils.to_categorical(y_test),
-        verbose=0
-    )
-    print(f"Test loss: {loss:.4f}")
+    probabilities = trained_model.predict(scaler.transform(X_test), verbose=0)
+    accuracy = np.mean(probabilities.argmax(axis=1) == y_test)
     print(f"Test accuracy: {accuracy:.4f}")
     
     return trained_model
@@ -238,19 +233,24 @@ def example_federated_tensorflow():
 # Example 3: Federated Learning with Privacy Features
 def example_federated_with_privacy():
     """
-    Federated learning with differential privacy and secure aggregation.
-    This example demonstrates how to enable privacy-preserving features in federated learning.
+    Federated learning with differential privacy.
+    Every client clips the influence of each record and adds noise while it trains.
+    
+    Secure aggregation, which hides the update of each client from the server, is NOT available:
+    FederatedConfig accepts use_secure_aggregation, but it has no effect at the moment.
     """
     print_header("Example 3: Federated Learning with Privacy Features")
     
     # Create synthetic dataset
+    # (more records than above: the noise hides single records, so each client needs many)
     X, y = make_classification(
-        n_samples=1000, 
+        n_samples=6000, 
         n_features=10, 
         n_informative=5,
         n_classes=2, 
         random_state=42
     )
+    X, X_test, y, y_test = train_test_split(X, y, test_size=1000, random_state=42)
     
     # Scale features
     scaler = StandardScaler()
@@ -295,14 +295,9 @@ def example_federated_with_privacy():
         fraction_fit=0.8,
         min_fit_clients=3,
         min_available_clients=4,
-        use_secure_aggregation=True,  # Enable secure aggregation
         apply_differential_privacy=True,  # Enable differential privacy
-        epsilon=2.0,  # Privacy budget
-        delta=1e-5,  # Privacy failure probability
-        # Advanced weight update configuration
-        weight_update_strategy="ema",  # Use exponential moving average
-        weight_mixing_rate=0.5,  # Mix 50% of new and old weights
-        warmup_rounds=2  # Gradually increase mixing rate over first 2 rounds
+        epsilon=2.0,  # Privacy budget of each client for all rounds together
+        delta=1e-5  # Privacy failure probability, well below 1 / records of a client
     )
     
     # Train the model using federated learning with privacy
@@ -315,20 +310,13 @@ def example_federated_with_privacy():
         batch_size=64,
         learning_rate=0.005,
         epochs=1,  # Use fewer local epochs when applying DP
-        verbose=True,
+        loss_fn=nn.BCELoss(),
         max_grad_norm=1.0  # Clipping parameter for differential privacy
     )
     
     print("Privacy-preserving federated training completed successfully.")
     
     # Test the trained model
-    X_test, y_test = make_classification(
-        n_samples=200, 
-        n_features=10, 
-        n_informative=5,
-        n_classes=2, 
-        random_state=43
-    )
     X_test_scaled = scaler.transform(X_test)
     
     # Evaluate the model
@@ -340,6 +328,9 @@ def example_federated_with_privacy():
         
     accuracy = np.mean(predicted == y_test)
     print(f"Test accuracy: {accuracy:.4f}")
+    assert accuracy > 0.7
+    print("Epsilon protects single records against everyone who sees the updates. Scaling the")
+    print("features with statistics of all records, as done here for simplicity, is not covered.")
     
     return trained_model
 
@@ -348,18 +339,23 @@ def example_federated_with_privacy():
 def example_federated_weight_strategies():
     """
     Comparing different weight update strategies in federated learning.
-    This example demonstrates the different weight update strategies available.
+    They decide how a client puts the shared weights into its own model before it trains.
+    
+    In a simulation, clients are created anew in every round, so "its own model" is always the
+    untrained one. That is why "ema" and weight constraints hold the training back here, and
+    "momentum" does the same as "direct". See examples/federated/weight_update_strategies.py.
     """
     print_header("Example 4: Comparing Weight Update Strategies")
     
     # Create synthetic dataset
     X, y = make_regression(
-        n_samples=1000, 
+        n_samples=1200, 
         n_features=20, 
         n_informative=10,
         noise=0.1,
         random_state=42
     )
+    X, X_test, y, y_test = train_test_split(X, y, test_size=200, random_state=42)
     
     # Scale features and target
     X_scaler = StandardScaler()
@@ -386,6 +382,7 @@ def example_federated_weight_strategies():
     def get_client_data_non_iid():
         """Create non-IID data distribution across clients."""
         # Split samples into 4 clients
+        rng = np.random.default_rng(42)
         client_data = {}
         
         # Client 1: mostly lower values of feature 0
@@ -410,11 +407,11 @@ def example_federated_weight_strategies():
         ))
         
         # Client 4: random mix
-        remaining = list(set(range(len(X_scaled))) - 
-                        set(c1_indices) - 
-                        set(c2_indices) - 
-                        set(c3_indices))
-        c4_indices = np.random.choice(remaining, 200, replace=False)
+        remaining = sorted(set(range(len(X_scaled))) - 
+                           set(c1_indices) - 
+                           set(c2_indices) - 
+                           set(c3_indices))
+        c4_indices = rng.choice(remaining, 200, replace=False)
         client_data["client-4"] = np.hstack((
             X_scaled[c4_indices], 
             y_scaled[c4_indices].reshape(-1, 1)
@@ -422,20 +419,13 @@ def example_federated_weight_strategies():
         
         return client_data
     
-    # Create test data
-    X_test, y_test = make_regression(
-        n_samples=200, 
-        n_features=20, 
-        n_informative=10,
-        noise=0.1,
-        random_state=43
-    )
     X_test_scaled = X_scaler.transform(X_test)
     y_test_scaled = y_scaler.transform(y_test.reshape(-1, 1)).flatten()
     
     # Function to train and evaluate model with a specific strategy
     def train_with_strategy(strategy, mixing_rate=0.5, momentum=0.9, constraints=False):
-        # Create a new model instance
+        # Create a new model instance, with the same start and the same batches every time
+        torch.manual_seed(42)
         input_dim = X_scaled.shape[1]
         model = RegressionModel(input_dim)
         
@@ -449,12 +439,11 @@ def example_federated_weight_strategies():
             weight_mixing_rate=mixing_rate,
             weight_momentum=momentum,
             apply_weight_constraints=constraints,
-            max_weight_change=0.2 if constraints else None,
-            warmup_rounds=2
+            max_weight_change=0.2  # Relative change of a weight, only used with constraints
         )
         
         # Train the model
-        print(f"Training with {strategy} strategy...")
+        print(f"Training with {strategy} strategy{' and constraints' if constraints else ''}...")
         trained_model = train_federated(
             model=model,
             client_data_fn=get_client_data_non_iid,
@@ -463,7 +452,7 @@ def example_federated_weight_strategies():
             batch_size=32,
             learning_rate=0.01,
             epochs=2,
-            verbose=False  # Reduce output verbosity
+            loss_fn=nn.MSELoss()  # The default loss is for classification
         )
         
         # Evaluate the model
@@ -474,8 +463,6 @@ def example_federated_weight_strategies():
             
         # Calculate MSE
         mse = np.mean((predictions - y_test_scaled) ** 2)
-        
-        print(f"  {strategy} strategy - Test MSE: {mse:.5f}")
         return mse, trained_model
     
     # Compare different strategies
@@ -508,10 +495,15 @@ def example_federated_weight_strategies():
     results["momentum_constrained"] = momentum_constrained_mse
     
     # Display results
-    print("\nStrategy Comparison Results:")
+    print("\nStrategy Comparison Results (MSE of always predicting the mean: "
+          f"{np.mean(y_test_scaled ** 2):.5f}):")
     for strategy, mse in results.items():
         print(f"  {strategy}: MSE = {mse:.5f}")
-        
+    assert direct_mse < 0.1
+    assert abs(momentum_mse - direct_mse) < 0.02, "momentum differs from direct now: update the text"
+    assert min(ema_mse, momentum_constrained_mse) > direct_mse, "update the text"
+    print("In a simulation, use 'direct': the others give the same result or a worse one.")
+    
     # Plot the results
     plt.figure(figsize=(10, 6))
     strategies = list(results.keys())
@@ -527,10 +519,12 @@ def example_federated_weight_strategies():
     for i, mse in enumerate(mses):
         plt.text(i, mse + max(mses) * 0.05, f"{mse:.5f}", ha='center')
     
-    plt.savefig('federated_strategies_comparison.png')
-    plt.close()
-    
-    print("\nResults have been saved to 'federated_strategies_comparison.png'")
+    # The folder is deleted again. Use a path of your own to keep the chart.
+    with tempfile.TemporaryDirectory() as folder:
+        chart = Path(folder) / 'federated_strategies_comparison.png'
+        plt.savefig(chart)
+        plt.close()
+        print(f"\nChart of the results: {chart.name}, {chart.stat().st_size // 1024} KB")
     
     return results, direct_model, ema_model, momentum_model, momentum_constrained_model
 
@@ -539,7 +533,8 @@ def example_federated_weight_strategies():
 def example_client_server_setup():
     """
     Demonstrate how to set up a federated learning server and client.
-    Note: This code is not actually run, but shows the API usage.
+    Note: This code is not actually run, but shows the API usage. For a version that runs, see
+    examples/federated/grpc_server_and_clients.py.
     """
     print_header("Example 5: Client/Server Setup (Demonstration Only)")
     
@@ -578,16 +573,8 @@ def example_client_server_setup():
         fraction_fit=0.8,
         min_fit_clients=5,
         min_available_clients=8,
-        server_address="0.0.0.0:8080",  # Listen on all interfaces
-        use_secure_aggregation=True,
-        apply_differential_privacy=True,
-        epsilon=1.0,
-        delta=1e-5,
-        weight_update_strategy="momentum",
-        weight_mixing_rate=0.1,
-        weight_momentum=0.9,
-        apply_weight_constraints=True,
-        max_weight_change=0.15
+        server_address="0.0.0.0:8080"  # Listen on all interfaces
+        # Privacy is not configured here: every client sets its own budget (see below)
     )
     
     # Start the server
@@ -603,6 +590,7 @@ def example_client_server_setup():
     print("\n--- Client Side Code ---")
     code = """
     # Import required libraries
+    import torch
     import torch.nn as nn
     import pandas as pd
     from secureml.federated import start_federated_client
@@ -635,15 +623,15 @@ def example_client_server_setup():
         data=local_data,
         server_address="fl-server.example.com:8080",
         framework="pytorch",
-        apply_differential_privacy=True,  # Enable DP locally as well
-        epsilon=1.0,
+        apply_differential_privacy=True,  # The noise is added here, before anything is sent
+        epsilon=1.0,  # Budget of this client for all rounds together
         delta=1e-5,
         test_split=0.2,  # Use 20% of data for local evaluation
         batch_size=32,
         learning_rate=0.001,
-        optimizer="adam",
-        loss_fn="cross_entropy",
-        target_column="diagnosis"  # Specify the target column in the DataFrame
+        optimizer=torch.optim.Adam,  # The class, not a name
+        loss_fn=nn.CrossEntropyLoss(),
+        target_column="diagnosis"  # Column with the class numbers 0 to 4
     )
     """
     print(code)
@@ -652,13 +640,18 @@ def example_client_server_setup():
     print("1. The server would run on a dedicated machine/cloud instance")
     print("2. Each client would be a separate organization/device/hospital")
     print("3. Clients connect to the server when they're ready to participate")
-    print("4. The training happens without sharing the raw data")
+    print("4. The training happens without sharing the raw data, but the server sees the update of")
+    print("   each client, which can reveal something about its data. Differential privacy limits that.")
+    print("5. The connection above is neither encrypted nor authenticated: use a VPN or a TLS proxy")
     
     return None
 
 
 # Run the examples
 if __name__ == "__main__":
+    logging.getLogger("flwr").setLevel(logging.ERROR)  # hide the round-by-round log
+    torch.manual_seed(42)
+    
     print("SecureML Federated Learning Examples")
     print("-----------------------------------")
     
@@ -677,4 +670,7 @@ if __name__ == "__main__":
     # Client/server setup example (demonstration only)
     example_client_server_setup()
     
-    print("\nAll examples completed successfully.") 
+    if tf is None:
+        print("\nAll examples completed, except example 2, which needs TensorFlow.")
+    else:
+        print("\nAll examples completed successfully.")
