@@ -11,7 +11,7 @@ on:
   
   # Run on release creation
   release:
-    types: [ created, published ]
+    types: [ published ]
   
   # Run every night at midnight UTC
   schedule:
