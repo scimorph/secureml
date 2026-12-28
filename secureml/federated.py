@@ -7,6 +7,7 @@ without being centralized.
 """
 
 from typing import Any, Callable, Dict, Optional, Tuple, Union
+import functools
 import importlib.util
 import logging
 import os
@@ -95,7 +96,8 @@ class FederatedConfig:
             server_address: Server address in the format 'host:port'
             use_secure_aggregation: Whether to use secure aggregation protocol
             apply_differential_privacy: Whether to apply differential privacy
-            epsilon: Privacy budget for differential privacy (if enabled)
+            epsilon: Privacy budget of each client for all training rounds together
+                (if differential privacy is enabled)
             delta: Privacy failure probability for differential privacy (if enabled)
             weight_update_strategy: Strategy for weight updates ("direct", "ema", "momentum")
             weight_mixing_rate: Weight for new parameters in mixing strategies
@@ -311,9 +313,12 @@ def start_federated_client(
         server_address: Address of the federated learning server (host:port)
         framework: ML framework to use ('pytorch', 'tensorflow', or 'auto' to detect)
         apply_differential_privacy: Whether to apply differential privacy to local updates
-        epsilon: Privacy budget for differential privacy (if enabled)
+        epsilon: Privacy budget for all training rounds together (if differential privacy
+            is enabled). With PyTorch, the client stops training once it is used up.
         delta: Privacy failure probability for differential privacy (if enabled)
-        **kwargs: Additional parameters for specific client configurations
+        **kwargs: Additional parameters for specific client configurations, such as
+            epochs (local epochs per round) and num_rounds (number of rounds to spread the
+            privacy budget over; by default the number that the server announces)
 
     Raises:
         ImportError: If Flower or required ML framework is not installed
@@ -493,6 +498,26 @@ def _detect_framework(model: Any) -> str:
     )
 
 
+@functools.lru_cache
+def _get_noise_multiplier(
+    epsilon: float, delta: float, sample_rate: float, epochs: int
+) -> float:
+    """
+    Get the noise that keeps private training within the privacy budget.
+
+    This takes seconds, and simulations need the same value for every client and round.
+    """
+    from opacus.accountants.utils import get_noise_multiplier
+
+    return get_noise_multiplier(
+        target_epsilon=epsilon,
+        target_delta=delta,
+        sample_rate=sample_rate,
+        epochs=epochs,
+        accountant="prv",
+    )
+
+
 def _create_pytorch_client(
     model: Any,
     data: Union[pd.DataFrame, np.ndarray],
@@ -637,18 +662,37 @@ def _create_pytorch_client(
     # Setup loss function
     loss_fn = kwargs.get("loss_fn", torch.nn.CrossEntropyLoss())
 
-    # Apply DP if requested
-    if apply_differential_privacy:
-        privacy_engine = PrivacyEngine()
-        model, optimizer, train_loader = privacy_engine.make_private_with_epsilon(
-            module=model,
-            optimizer=optimizer,
-            data_loader=train_loader,
-            epochs=kwargs.get("epochs", 1),
-            target_epsilon=epsilon,
-            target_delta=delta,
-            max_grad_norm=kwargs.get("max_grad_norm", 1.0),
-        )
+    # Epochs that the privacy budget still allows, or None before private training starts
+    remaining_epochs: Optional[int] = None
+
+    def spend_privacy_budget(local_epochs: int, config: Dict[str, Any]) -> None:
+        """
+        Reserve privacy budget for the epochs of one round.
+
+        The noise is chosen in the first round, when the number of rounds is known, so
+        that epsilon covers all rounds together. Training beyond that is refused.
+        """
+        nonlocal model, optimizer, train_loader, remaining_epochs
+        if remaining_epochs is None:
+            num_rounds = int(kwargs.get("num_rounds") or config.get("num_rounds", 1))
+            remaining_epochs = num_rounds * local_epochs
+            model.train()  # Opacus only accepts models in training mode
+            model, optimizer, train_loader = PrivacyEngine().make_private(
+                module=model,
+                optimizer=optimizer,
+                data_loader=train_loader,
+                noise_multiplier=_get_noise_multiplier(
+                    epsilon, delta, 1 / len(train_loader), remaining_epochs
+                ),
+                max_grad_norm=kwargs.get("max_grad_norm", 1.0),
+            )
+        if local_epochs > remaining_epochs:
+            raise RuntimeError(
+                f"The privacy budget (epsilon={epsilon}) is used up, so this client does not "
+                "train further. If the server does not announce its number of rounds, "
+                "pass num_rounds to start_federated_client."
+            )
+        remaining_epochs -= local_epochs
 
     # Get weight update configuration from kwargs or use defaults
     weight_update_strategy = kwargs.get("weight_update_strategy", "direct")
@@ -748,11 +792,14 @@ def _create_pytorch_client(
 
         def fit(self, parameters, config):
             """Train the model on the local dataset."""
+            local_epochs = config.get("epochs", kwargs.get("epochs", 1))
+            if apply_differential_privacy:
+                spend_privacy_budget(local_epochs, config)
+
             self.set_parameters(parameters)
             
             # Training
             model.train()
-            local_epochs = config.get("epochs", 1)
             
             for _ in range(local_epochs):
                 for inputs, targets in train_loader:
@@ -1034,7 +1081,7 @@ def _create_tensorflow_client(
             self.set_parameters(parameters)
             
             # Training
-            local_epochs = config.get("epochs", 1)
+            local_epochs = config.get("epochs", kwargs.get("epochs", 1))
             history = model.fit(
                 train_dataset,
                 epochs=local_epochs,
@@ -1166,6 +1213,24 @@ def _create_tensorflow_client_fn(
     return client_fn
 
 
+def _get_strategy_kwargs(config: FederatedConfig, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Get the additional arguments for the Flower strategy.
+
+    They make the server announce the number of rounds to the clients, which need it
+    to spread their privacy budget over the whole training.
+    """
+    strategy_kwargs = dict(kwargs.get("strategy_kwargs", {}))
+    custom_config_fn = strategy_kwargs.get("on_fit_config_fn")
+
+    def fit_config(server_round: int) -> Dict[str, Any]:
+        custom_config = custom_config_fn(server_round) if custom_config_fn else {}
+        return {"num_rounds": config.num_rounds, **custom_config}
+
+    strategy_kwargs["on_fit_config_fn"] = fit_config
+    return strategy_kwargs
+
+
 def _create_pytorch_server(
     model: Any,
     config: FederatedConfig,
@@ -1212,7 +1277,7 @@ def _create_pytorch_server(
         min_fit_clients=config.min_fit_clients,
         min_available_clients=config.min_available_clients,
         evaluate_fn=kwargs.get("evaluate_fn", None),  # Changed from eval_fn
-        **kwargs.get("strategy_kwargs", {})
+        **_get_strategy_kwargs(config, kwargs)
     )
     
     # Create and return server
@@ -1256,7 +1321,7 @@ def _create_tensorflow_server(
         min_fit_clients=config.min_fit_clients,
         min_available_clients=config.min_available_clients,
         evaluate_fn=kwargs.get("evaluate_fn", None),  # Changed from eval_fn
-        **kwargs.get("strategy_kwargs", {})
+        **_get_strategy_kwargs(config, kwargs)
     )
     
     # Create and return server
