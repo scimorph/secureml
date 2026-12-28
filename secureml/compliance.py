@@ -659,7 +659,7 @@ def _check_lgpd_compliance(
     if legal_basis_fields and not any(field in metadata for field in legal_basis_fields):
         report.add_issue(
             component="Metadata",
-            warning="No legal basis for processing identified",
+            issue="No legal basis for processing identified",
             severity="high",
             recommendation=(
                 "Document the legal basis for processing personal data "
@@ -821,7 +821,7 @@ def identify_personal_data(
         # Identify potential text columns for content analysis
         text_columns = [
             col for col in data.columns 
-            if data[col].dtype == "object" and not col in result["columns"]
+            if pd.api.types.is_string_dtype(data[col].dtype) and not col in result["columns"]
         ]
         
         if text_columns and len(data) > 0:
@@ -921,7 +921,7 @@ def identify_phi(
         # Identify potential text columns for content analysis
         text_columns = [
             col for col in data.columns 
-            if data[col].dtype == "object" and not col in result["columns"]
+            if pd.api.types.is_string_dtype(data[col].dtype) and not col in result["columns"]
         ]
         
         if text_columns and len(data) > 0:

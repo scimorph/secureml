@@ -97,6 +97,8 @@ class MockAnonymizationModule:
                 
                 # If there are rare values, replace them (preserving nulls)
                 if len(rare_values) > 0:
+                    # pandas 3 refuses to write text into numeric columns
+                    df[col] = df[col].astype(object)
                     df.loc[non_null_mask & df[col].isin(rare_values), col] = "[RARE_VALUE]"
                 # If no rare values but still a sensitive column, modify it anyway (preserving nulls)
                 elif col in sensitive_columns:

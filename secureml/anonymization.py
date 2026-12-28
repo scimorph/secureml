@@ -22,6 +22,19 @@ class _DataConverter:
         self.columns = columns
         self._check_optional_dependencies()
 
+    def _check_optional_dependencies(self) -> None:
+        """Load Polars and PyArrow if they are installed; otherwise set them to None."""
+        try:
+            import polars as pl
+        except ImportError:
+            pl = None
+        try:
+            import pyarrow as pa
+        except ImportError:
+            pa = None
+        self.pl = pl
+        self.pa = pa
+
     def to_dataframe(self) -> pd.DataFrame:
         """Converts the input data to a pandas DataFrame."""
         data = self.original_data
@@ -97,6 +110,15 @@ class _DataConverter:
             str: lambda d: d,  # Return DataFrame for file/string inputs
         }
 
+        # Rows given as lists or tuples are returned the same way
+        if isinstance(self.original_data, list) and isinstance(
+            self.original_data[0], (list, tuple)
+        ):
+            row_type = type(self.original_data[0])
+            if row_type not in (list, tuple):
+                row_type = tuple
+            return [row_type(row) for row in df.values.tolist()]
+
         # Add optional dependency conversions
         if self.pl:
             conversion_map[self.pl.DataFrame] = lambda d: self.pl.from_pandas(d)
@@ -110,10 +132,6 @@ class _DataConverter:
                 isinstance(self.original_data, type_class)
             ):
                 return func(df)
-
-        # Default fallback for list of lists/tuples
-        if isinstance(self.original_data, list):
-            return df.to_records(index=False).tolist()
 
         # If no specific conversion is found, return the DataFrame
         return df
@@ -398,7 +416,7 @@ def _identify_sensitive_columns(data: pd.DataFrame) -> List[str]:
             continue
 
         # Check text columns for potential patterns
-        if data[col].dtype == "object":
+        if pd.api.types.is_string_dtype(data[col].dtype):
             # Sample some values to check (avoid checking entire large datasets)
             sample_size = min(1000, len(data))
             sample = data[col].dropna().astype(str).sample(sample_size, replace=True)
@@ -473,9 +491,10 @@ def _apply_k_anonymity(
     # Separate categorical and numerical quasi-identifiers
     categorical_qi = []
     for col in quasi_identifier_columns:
-        is_object = pd.api.types.is_object_dtype(anonymized_data[col])
-        is_categorical = pd.api.types.is_categorical_dtype(anonymized_data[col])
-        if is_object or is_categorical:
+        # True for object columns and for the str dtype that pandas 3 infers
+        is_text = pd.api.types.is_string_dtype(anonymized_data[col].dtype)
+        is_categorical = isinstance(anonymized_data[col].dtype, pd.CategoricalDtype)
+        if is_text or is_categorical:
             categorical_qi.append(col)
 
     numerical_qi = [
@@ -695,6 +714,8 @@ def _apply_k_anonymity(
 
     # Apply suppressions
     if suppressed_indices:
+        # pandas 3 refuses to write text into numeric columns
+        result_data[qi_columns] = result_data[qi_columns].astype(object)
         for idx in suppressed_indices:
             for col in qi_columns:
                 result_data.loc[idx, col] = "[SUPPRESSED]"
@@ -713,6 +734,7 @@ def _apply_k_anonymity(
 
     # If we still have small classes, apply additional suppression
     if not small_classes.empty:
+        result_data[qi_columns] = result_data[qi_columns].astype(object)
         # Identify records in remaining small classes
         for small_class_idx, count in small_classes.items():
             mask = pd.Series(True, index=result_data.index)
@@ -784,7 +806,10 @@ def _apply_pseudonymization(
             - "custom": Custom mapping with format preservation
         preserve_format: Whether to preserve the format of the original values
         salt: Optional salt for deterministic pseudonymization
-        **kwargs: Additional parameters for specific strategies
+        **kwargs: Additional parameters for specific strategies. For "fpe":
+            - master_key: Encryption key (bytes or str) to use directly
+            - master_key_name: Name of the key to load from the key manager
+              when master_key is not given (default: "fpe_master_key")
 
     Returns:
         The pseudonymized dataset
@@ -870,7 +895,10 @@ def _apply_pseudonymization(
         if len(value) < 4:
             return _preserve_format(value, _generate_hash(value), format_pattern)
 
-        # Generate key if not provided
+        if key is None:
+            key = kwargs.get("master_key")
+            if isinstance(key, str):
+                key = key.encode()
         if key is None:
             # Use secure key management to retrieve the master key
             master_key_name = kwargs.get("master_key_name", "fpe_master_key")
@@ -985,7 +1013,9 @@ def _apply_pseudonymization(
         # Process based on strategy
         if strategy == "hash":
             pseudonymized_data[col] = pseudonymized_data[col].map(
-                lambda x: _preserve_format(x, _generate_hash(str(x)), format_pattern)
+                lambda x: _preserve_format(
+                    str(x), _generate_hash(str(x)), format_pattern
+                )
                 if pd.notna(x)
                 else x
             )
@@ -1754,7 +1784,7 @@ def _apply_generalization(
         col_dtype = generalized_data[col].dtype
         is_numeric = pd.api.types.is_numeric_dtype(col_dtype)
         is_datetime = pd.api.types.is_datetime64_dtype(col_dtype)
-        is_categorical = pd.api.types.is_categorical_dtype(col_dtype)
+        is_categorical = isinstance(col_dtype, pd.CategoricalDtype)
         is_string = pd.api.types.is_string_dtype(
             col_dtype
         ) or pd.api.types.is_object_dtype(col_dtype)

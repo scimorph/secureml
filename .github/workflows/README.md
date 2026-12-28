@@ -21,7 +21,7 @@ The workflow consists of three main jobs:
 
 #### 1. Test
 
-- Runs on latest Ubuntu with Python 3.11
+- Runs on latest Ubuntu with Python 3.11, 3.12, 3.13, 3.14 and 3.15
 - Sets up uv and dependencies
 - Performs code quality checks with isort and black
 - Runs static type checking with mypy

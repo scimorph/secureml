@@ -1,17 +1,19 @@
 """Tests that run the real SDV library, which the other synthetic data tests mock."""
 
-import importlib.util
+import sys
 
 import numpy as np
 import pandas as pd
 import pytest
 
-import secureml.synthetic
+from conftest import load_unpatched
 
-# test_synthetic.py patches secureml.synthetic for the whole session, so load a clean copy.
-_spec = importlib.util.spec_from_file_location("_unpatched_synthetic", secureml.synthetic.__file__)
-synthetic = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(synthetic)
+synthetic = load_unpatched("secureml.synthetic")
+
+
+requires_sdv = pytest.mark.skipif(
+    sys.version_info >= (3, 15), reason="SDV 2.2.1 requires Python <3.15, so it cannot be installed"
+)
 
 
 @pytest.fixture
@@ -33,6 +35,7 @@ def _generate(template, num_samples=50, **kwargs):
     return synthetic._generate_sdv_synthetic(template, num_samples, ["name"], **kwargs)
 
 
+@requires_sdv
 @pytest.mark.parametrize(
     ("synthesizer_type", "kwargs"),
     [("copula", {}), ("ctgan", {"epochs": 1}), ("tvae", {"epochs": 1})],
@@ -44,6 +47,7 @@ def test_synthesizers(template, synthesizer_type, kwargs):
     assert not set(result["name"]) & set(template["name"])
 
 
+@requires_sdv
 def test_constraints(template):
     result = _generate(
         template,

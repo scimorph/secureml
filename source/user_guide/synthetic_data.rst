@@ -98,7 +98,7 @@ More sophisticated method that preserves statistical relationships:
 SDV Integration Methods
 ^^^^^^^^^^^^^^^^^^^^^
 
-Integration with the Synthetic Data Vault (SDV) library for advanced generation (requires SDV to be installed):
+Integration with the Synthetic Data Vault (SDV) library for advanced generation (requires SDV, which does not support Python 3.15 yet):
 
 .. code-block:: python
 

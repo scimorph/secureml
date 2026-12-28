@@ -4,6 +4,8 @@ Shared pytest fixtures for SecureML tests.
 This module contains fixtures that can be used across all test files.
 """
 
+import importlib
+import importlib.util
 import os
 import sys
 import tempfile
@@ -12,6 +14,29 @@ from typing import Dict, List, Any
 import pandas as pd
 import pytest
 import numpy as np
+from hypothesis import settings
+
+
+# Example run times vary too much between machines to be a useful check
+settings.register_profile("secureml", deadline=None)
+settings.load_profile("secureml")
+
+
+def load_unpatched(name: str):
+    """
+    Load a separate copy of a secureml module, without mocks.
+
+    Some test modules patch functions in secureml for the whole session when they are
+    imported. Tests of the real code need a copy that those patches do not reach.
+    """
+    original = importlib.import_module(name)
+    package, _, module_name = name.rpartition(".")
+    spec = importlib.util.spec_from_file_location(
+        f"{package}._unpatched_{module_name}", original.__file__
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 # Define a minimal mock for Flower (fl)

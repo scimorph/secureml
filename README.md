@@ -52,10 +52,13 @@ SecureML is an open-source Python library that integrates with popular machine l
 
 ## Installation
 
-With pip (Python 3.11-3.12):
+With pip (Python 3.11-3.15):
 ```bash
 pip install secureml
 ```
+
+On Python 3.15 the `sdv-*` synthetic data methods are unavailable, because SDV does not support it yet. See the [installation guide](https://secureml.readthedocs.io/en/latest/installation.html) for details.
+
 ### Optional Dependencies
 
 ```bash

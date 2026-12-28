@@ -81,7 +81,7 @@ class MockSyntheticModule:
         for col in template.columns:
             if col in sensitive_columns:
                 # For sensitive columns, generate random but realistic-looking values
-                if template[col].dtype == np.dtype('O'):  # String columns
+                if pd.api.types.is_string_dtype(template[col].dtype):  # String columns
                     # Generate random strings
                     synthetic_data[col] = [f"Synthetic_{i}_{col}" for i in range(num_samples)]
                 else:
@@ -102,7 +102,7 @@ class MockSyntheticModule:
         synthetic_data = pd.DataFrame(columns=template.columns)
         
         for col in template.columns:
-            if template[col].dtype == np.dtype('O'):  # String columns
+            if pd.api.types.is_string_dtype(template[col].dtype):  # String columns
                 # For categorical columns, sample based on distribution
                 value_counts = template[col].value_counts(normalize=True)
                 synthetic_data[col] = np.random.choice(
@@ -110,7 +110,7 @@ class MockSyntheticModule:
                     num_samples, 
                     p=value_counts.values
                 )
-            elif np.issubdtype(template[col].dtype, np.number):  # Numeric columns
+            elif pd.api.types.is_numeric_dtype(template[col].dtype):  # Numeric columns
                 # For numeric columns, sample from distribution
                 mean = template[col].mean()
                 std = template[col].std() or 1.0  # Default to 1.0 if std is 0
@@ -122,7 +122,7 @@ class MockSyntheticModule:
                 synthetic_data[col] = synthetic_data[col].clip(min_val, max_val)
                 
                 # Convert to integers if the original column was integers
-                if np.issubdtype(template[col].dtype, np.integer):
+                if pd.api.types.is_integer_dtype(template[col].dtype):
                     synthetic_data[col] = synthetic_data[col].round().astype(int)
             else:
                 # For other types, just sample with replacement
@@ -154,12 +154,12 @@ class MockSyntheticModule:
             
             # Add some noise to numeric columns
             for col in synthetic_data.columns:
-                if np.issubdtype(synthetic_data[col].dtype, np.number):
+                if pd.api.types.is_numeric_dtype(synthetic_data[col].dtype):
                     noise = np.random.normal(0, synthetic_data[col].std() * 0.1, num_samples)
                     synthetic_data[col] = synthetic_data[col] + noise
                     
                     # Convert to integers if the original column was integers
-                    if np.issubdtype(template[col].dtype, np.integer):
+                    if pd.api.types.is_integer_dtype(template[col].dtype):
                         synthetic_data[col] = synthetic_data[col].round().astype(int)
             
             return synthetic_data

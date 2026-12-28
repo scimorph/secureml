@@ -5,6 +5,7 @@ This module provides tools to create synthetic datasets that mimic
 the statistical properties of real data without containing sensitive information.
 """
 
+import sys
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -27,6 +28,13 @@ try:
     SDV_AVAILABLE = True
 except ImportError:
     SDV_AVAILABLE = False
+    if sys.version_info >= (3, 15):
+        _SDV_INSTALL_HINT = (
+            "SDV does not support Python 3.15 yet. Use Python 3.11-3.14 for the "
+            "sdv-* methods, or method='copula', 'statistical' or 'simple'."
+        )
+    else:
+        _SDV_INSTALL_HINT = "Please install it with 'pip install sdv'."
 else:
     class _UniqueConstraint(SingleTableProgrammableConstraint):
         """Reject sampled rows that repeat a combination of the given columns.
@@ -132,7 +140,7 @@ def generate_synthetic_data(
     if method in sdv_methods and not SDV_AVAILABLE:
         raise ImportError(
             f"Method '{method}' requires the SDV package. "
-            f"Please install it with 'pip install sdv'."
+            f"{_SDV_INSTALL_HINT}"
         )
         
     # Generate synthetic data using the specified method
@@ -466,7 +474,7 @@ def _generate_simple_synthetic(
         else:
             # For non-sensitive columns, sample from observed distribution
             if (template[col].nunique() < 10 
-                    or pd.api.types.is_categorical_dtype(template[col])):
+                    or isinstance(template[col].dtype, pd.CategoricalDtype)):
                 # For categorical columns, preserve distribution
                 value_counts = template[col].value_counts(normalize=True)
                 synthetic_data[col] = np.random.choice(
@@ -486,6 +494,22 @@ def _generate_simple_synthetic(
                 )
     
     return synthetic_data
+
+
+def _sample_numeric(values: np.ndarray, num_samples: int) -> np.ndarray:
+    """
+    Sample from the distribution of the values, staying within their range.
+
+    Each sample picks a random value and moves it to a random point up to halfway
+    to its neighbours. Unlike a KDE, whose bandwidth depends on the overall spread,
+    this keeps the mean and standard deviation of skewed data.
+    """
+    ordered = np.sort(values).astype(float)
+    midpoints = (ordered[1:] + ordered[:-1]) / 2
+    low = np.concatenate([ordered[:1], midpoints])
+    high = np.concatenate([midpoints, ordered[-1:]])
+    chosen = np.random.randint(len(ordered), size=num_samples)
+    return np.random.uniform(low[chosen], high[chosen])
 
 
 def _generate_statistical_synthetic(
@@ -567,8 +591,8 @@ def _generate_statistical_synthetic(
         elif pd.api.types.is_datetime64_dtype(data[col]):
             date_cols.append(col)
         # Check if it's categorical or object with low cardinality
-        elif (pd.api.types.is_categorical_dtype(data[col]) or 
-              (pd.api.types.is_object_dtype(data[col]) and 
+        elif (isinstance(data[col].dtype, pd.CategoricalDtype) or 
+              (pd.api.types.is_string_dtype(data[col].dtype) and 
                data[col].nunique() <= categorical_threshold)):
             categorical_cols.append(col)
         else:
@@ -578,7 +602,7 @@ def _generate_statistical_synthetic(
     for col in date_cols:
         if not data[col].isna().all():
             # Convert to numeric (timestamps)
-            timestamps = data[col].astype('int64') // 10**9
+            timestamps = data[col].astype('datetime64[s]').astype('int64')
             
             # Fit a kernel density
             kde = stats.gaussian_kde(timestamps.dropna())
@@ -600,7 +624,6 @@ def _generate_statistical_synthetic(
 
     # Step 4: Handle numeric columns
     if numeric_cols:
-        synthetic_data = pd.DataFrame(index=range(num_samples), columns=template.columns)
         for col in numeric_cols:
             values = template[col].dropna().values
             if len(values) > 1:
@@ -612,13 +635,7 @@ def _generate_statistical_synthetic(
                     probabilities = counts / len(values)
                     synthetic_data[col] = np.random.choice(unique, num_samples, replace=True, p=probabilities)
                 else:
-                    # Use KDE for better distribution fit
-                    kde = stats.gaussian_kde(values)
-                    synthetic_values = kde.resample(num_samples)[0]
-                    # Clip to original range to avoid extreme outliers
-                    min_val, max_val = template[col].min(), template[col].max()
-                    synthetic_values = np.clip(synthetic_values, min_val, max_val)
-                    synthetic_data[col] = synthetic_values
+                    synthetic_data[col] = _sample_numeric(values, num_samples)
                 
                 # Preserve integer dtype
                 if pd.api.types.is_integer_dtype(template[col]):
@@ -754,7 +771,7 @@ def _generate_statistical_synthetic(
                 # Try to match the original dtype
                 try:
                     orig_dtype = data[col].dtype
-                    if pd.api.types.is_categorical_dtype(orig_dtype):
+                    if isinstance(orig_dtype, pd.CategoricalDtype):
                         # Ensure all synthetic values are in the original categories
                         orig_categories = data[col].cat.categories
                         synthetic_values = synthetic_data[col].values
@@ -812,7 +829,7 @@ def _generate_sensitive_values(col: str, data_series: pd.Series, num_samples: in
             if pd.api.types.is_integer_dtype(dtype):
                 synthetic_values = np.round(synthetic_values).astype(int)
     # For categorical sensitive columns, generate similar distribution but with fake values
-    elif pd.api.types.is_categorical_dtype(dtype) or data_series.nunique() < 20:
+    elif isinstance(dtype, pd.CategoricalDtype) or data_series.nunique() < 20:
         # Get the distribution of values
         value_counts = data_series.value_counts(normalize=True)
         # Generate synthetic categorical values with the same distribution
@@ -897,8 +914,7 @@ def _generate_sdv_synthetic(
     """
     if not SDV_AVAILABLE:
         raise ImportError(
-            "SDV is required for this function. "
-            "Please install it with 'pip install sdv'."
+            f"SDV is required for this function. {_SDV_INSTALL_HINT}"
         )
     
     # Create a copy of the template
@@ -1138,7 +1154,7 @@ def _generate_gan_synthetic(
             elif pd.api.types.is_datetime64_dtype(data[col]):
                 datetime_cols.append(col)
                 # Convert datetime to numeric (timestamp)
-                data[col] = data[col].astype(np.int64) // 10**9
+                data[col] = data[col].astype('datetime64[s]').astype(np.int64)
                 numeric_cols.append(col)
             else:
                 categorical_cols.append(col)
@@ -1323,7 +1339,7 @@ def _generate_gan_synthetic(
             for col, dtype in original_dtypes.items():
                 if col in synthetic_df.columns:
                     try:
-                        if pd.api.types.is_categorical_dtype(dtype):
+                        if isinstance(dtype, pd.CategoricalDtype):
                             categories = template[col].cat.categories
                             synthetic_df[col] = pd.Categorical(
                                 synthetic_df[col], 
@@ -1431,7 +1447,7 @@ def _generate_copula_synthetic(
             if pd.api.types.is_datetime64_dtype(data[col]):
                 datetime_cols.append(col)
                 # Convert datetime to numeric (timestamp)
-                data[col] = data[col].astype(np.int64) // 10**9
+                data[col] = data[col].astype('datetime64[s]').astype(np.int64)
                 numeric_cols.append(col)
             elif pd.api.types.is_numeric_dtype(data[col]):
                 numeric_cols.append(col)
@@ -1597,7 +1613,7 @@ def _generate_copula_synthetic(
             for col, dtype in original_dtypes.items():
                 if col in synthetic_df.columns:
                     try:
-                        if pd.api.types.is_categorical_dtype(dtype):
+                        if isinstance(dtype, pd.CategoricalDtype):
                             categories = template[col].cat.categories
                             synthetic_df[col] = pd.Categorical(
                                 synthetic_df[col], 

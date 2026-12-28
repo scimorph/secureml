@@ -7,12 +7,16 @@ without being centralized.
 """
 
 from typing import Any, Callable, Dict, Optional, Tuple, Union
+import importlib.util
+import logging
 import os
 import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 # Placeholder for optional imports
 _HAS_FLOWER = False
@@ -29,6 +33,9 @@ try:
     _HAS_FLOWER = True
 except ImportError:
     pass
+
+# Flower simulations use Ray, which is not available for every platform
+_HAS_RAY = importlib.util.find_spec("ray") is not None
 
 # Try importing PyTorch
 try:
@@ -143,11 +150,12 @@ def train_federated(
         **kwargs: Additional parameters passed to client and server setup functions
 
     Returns:
-        The trained federated model
+        The trained federated model. This is the model passed in, updated in place.
 
     Raises:
         ImportError: If Flower or required ML framework is not installed
         ValueError: If the framework is not supported or cannot be detected
+        RuntimeError: If no training round produced an updated model
     """
     if not _HAS_FLOWER:
         raise ImportError(
@@ -190,13 +198,21 @@ def train_federated(
             f"Supported frameworks are 'pytorch' and 'tensorflow'."
         )
 
+    # Flower drops the strategy's reference to these once training starts
+    initial_parameters = server.strategy.initial_parameters
+
     # Start simulation
-    fl.simulation.start_simulation(
-        client_fn=client_fn,
-        num_clients=len(client_datasets),
-        server=server,
-        config=fl.server.ServerConfig(num_rounds=config.num_rounds),
-    )
+    if _HAS_RAY:
+        fl.simulation.start_simulation(
+            client_fn=client_fn,
+            num_clients=len(client_datasets),
+            server=server,
+            config=fl.server.ServerConfig(num_rounds=config.num_rounds),
+        )
+    else:
+        _simulate_in_process(client_fn, len(client_datasets), server, config.num_rounds)
+
+    _load_trained_parameters(model, server, initial_parameters, framework)
 
     # Save the trained model if path is provided
     if model_save_path is not None:
@@ -350,6 +366,101 @@ def start_federated_client(
 
     # Start the client
     fl.client.start_client(server_address=server_address, client=client)
+
+
+def _simulate_in_process(
+    client_fn: Callable[[str], 'fl.client.Client'],
+    num_clients: int,
+    server: 'fl.server.Server',
+    num_rounds: int,
+) -> None:
+    """
+    Run a federated learning simulation in this process, one client at a time.
+
+    This replaces Flower's simulation where Ray is not available.
+
+    Args:
+        client_fn: Function that creates a client based on its ID
+        num_clients: Number of clients to simulate
+        server: The Flower server that coordinates the training
+        num_rounds: Number of federated training rounds
+    """
+
+    class InProcessClientProxy(ClientProxy):
+        def _call(self, method: str, ins: Any) -> Any:
+            # Like Flower's simulation, create the client anew for every call
+            try:
+                return getattr(client_fn(self.cid), method)(ins)
+            except Exception:
+                # Flower counts failed clients but does not report their errors
+                logger.exception("Client %s failed in '%s'", self.cid, method)
+                raise
+
+        def get_properties(self, ins: Any, timeout: Any, group_id: Any) -> Any:
+            return self._call("get_properties", ins)
+
+        def get_parameters(self, ins: Any, timeout: Any, group_id: Any) -> Any:
+            return self._call("get_parameters", ins)
+
+        def fit(self, ins: Any, timeout: Any, group_id: Any) -> Any:
+            return self._call("fit", ins)
+
+        def evaluate(self, ins: Any, timeout: Any, group_id: Any) -> Any:
+            return self._call("evaluate", ins)
+
+        def reconnect(self, ins: Any, timeout: Any, group_id: Any) -> Any:
+            return fl.common.DisconnectRes(reason="")
+
+    for cid in range(num_clients):
+        server.client_manager().register(InProcessClientProxy(str(cid)))
+    server.set_max_workers(1)
+    server.fit(num_rounds=num_rounds, timeout=None)
+
+
+def _load_trained_parameters(
+    model: Any, server: Any, initial_parameters: Any, framework: str
+) -> None:
+    """
+    Copy the global parameters aggregated by a Flower server into the model.
+
+    Args:
+        model: The model to update in place
+        server: The Flower server, after training has finished
+        initial_parameters: The parameters that the server started from
+        framework: Framework of the model ('pytorch' or 'tensorflow')
+
+    Raises:
+        RuntimeError: If no training round produced an updated model
+    """
+    # Flower only replaces the parameters after a round with successful clients
+    if server.parameters is initial_parameters:
+        raise RuntimeError(
+            "Federated training did not update the model because no client completed "
+            "a training round. See the client errors logged above."
+        )
+
+    weights = fl.common.parameters_to_ndarrays(server.parameters)
+    if framework == "pytorch":
+        with torch.no_grad():
+            for tensor, weight in zip(model.state_dict().values(), weights):
+                tensor.copy_(torch.as_tensor(weight))
+    else:
+        for variable, weight in zip(model.weights, weights):
+            variable.assign(weight)
+
+
+def _get_client_dataset(
+    client_datasets: Dict[str, Union[pd.DataFrame, np.ndarray]], cid: str
+) -> Union[pd.DataFrame, np.ndarray]:
+    """
+    Get the dataset of a client.
+
+    Flower numbers simulated clients "0", "1", ..., whatever the keys of the
+    datasets are, so numeric IDs refer to the position of the dataset.
+    """
+    if cid.isdigit() and int(cid) < len(client_datasets):
+        return list(client_datasets.values())[int(cid)]
+    return client_datasets[cid]
 
 
 def _detect_framework(model: Any) -> str:
@@ -977,7 +1088,7 @@ def _create_pytorch_client_fn(
         client_model = copy.deepcopy(model)
         
         # Get this client's dataset
-        data = client_datasets.get(cid, next(iter(client_datasets.values())))
+        data = _get_client_dataset(client_datasets, cid)
         
         # Pass weight update configuration to client
         client_kwargs = {
@@ -1029,7 +1140,7 @@ def _create_tensorflow_client_fn(
         client_model.set_weights(model.get_weights())
         
         # Get this client's dataset
-        data = client_datasets.get(cid, next(iter(client_datasets.values())))
+        data = _get_client_dataset(client_datasets, cid)
         
         # Pass weight update configuration to client
         client_kwargs = {

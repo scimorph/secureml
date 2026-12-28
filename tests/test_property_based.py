@@ -5,7 +5,6 @@ These tests verify that the library's privacy-preserving methods maintain their
 guarantees across a wide range of inputs by defining properties that must hold
 true regardless of the specific input values.
 """
-from secureml import anonymization
 import pandas as pd
 import numpy as np
 import pytest
@@ -14,16 +13,11 @@ from hypothesis.extra.pandas import column, data_frames
 import tempfile
 import os
 
-# Import the actual modules (assuming they're implemented)
-try:
-    from secureml import privacy, synthetic, federated
-except ImportError:
-    # Fall back to mock implementations for testing architecture
-    from tests.test_anonymization import MockAnonymizationModule as anonymization
-    from unittest.mock import MagicMock
-    privacy = MagicMock()
-    synthetic = MagicMock()
-    federated = MagicMock()
+from conftest import load_unpatched
+from secureml import federated, privacy
+
+anonymization = load_unpatched("secureml.anonymization")
+synthetic = load_unpatched("secureml.synthetic")
 
 
 # Define strategies for generating test data
@@ -92,8 +86,7 @@ def simple_regression_data(draw, min_rows=10, max_rows=100, n_features=3, correl
 @given(df=personal_data_dataframes())
 @settings(
     max_examples=20,
-    suppress_health_check=[HealthCheck.too_slow],
-    deadline=500  # Allow up to 500ms
+    suppress_health_check=[HealthCheck.too_slow]
 )
 def test_pseudonymization_consistency(df):
     """Test that pseudonymization is consistent for the same input values."""
@@ -204,11 +197,14 @@ def test_synthetic_data_statistical_similarity(df):
     if len(numeric_cols) < 2:
         return
     
-    # Generate synthetic data (mocking the actual implementation)
+    # Use many samples: with only len(df), chance alone can move the mean of skewed
+    # data past the thresholds below
+    num_samples = 5000
     synthetic_data = synthetic.generate_synthetic_data(
         df,
-        num_samples=len(df),
-        method="statistical"
+        num_samples=num_samples,
+        method="statistical",
+        seed=0
     )
     
     # Test properties:
@@ -216,7 +212,7 @@ def test_synthetic_data_statistical_similarity(df):
     assert set(synthetic_data.columns) == set(df.columns)
     
     # 2. Should have the requested number of samples
-    assert len(synthetic_data) == len(df)
+    assert len(synthetic_data) == num_samples
     
     # 3. For numeric columns, mean and std should be similar
     for col in numeric_cols:

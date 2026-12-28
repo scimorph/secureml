@@ -189,28 +189,30 @@ class KeyManager:
         # If it's a string, convert to bytes
         if isinstance(key_material, str):
             # Check if it's hex encoded
-            if all(c in "0123456789abcdefABCDEF" for c in key_material):
-                key_bytes = bytes.fromhex(key_material)
+            if len(key_material) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF" for c in key_material
+            ):
+                key = bytes.fromhex(key_material)
             else:
                 # Assume it's utf-8 encoded
-                key_bytes = key_material.encode('utf-8')
+                key = key_material.encode('utf-8')
         elif not isinstance(key_material, bytes):
             # If it's neither string nor bytes, hash it to get bytes
-            key_bytes = hashlib.sha256(str(key_material).encode()).digest()
+            key = hashlib.sha256(str(key_material).encode()).digest()
         else:
-            key_bytes = key_material
+            key = key_material
             
         # Ensure key is the right length by hashing if necessary
-        if len(key_bytes) != key_bytes:
-            key_bytes = hashlib.sha256(key_bytes).digest()[:key_bytes]
+        if len(key) != key_bytes:
+            key = hashlib.sha256(key).digest()[:key_bytes]
             
         # Return in the requested encoding
         if encoding == "bytes":
-            return key_bytes
+            return key
         elif encoding == "hex":
-            return key_bytes.hex()
+            return key.hex()
         elif encoding == "base64":
-            return base64.b64encode(key_bytes).decode('ascii')
+            return base64.b64encode(key).decode('ascii')
         else:
             raise ValueError(f"Unsupported encoding: {encoding}")
     

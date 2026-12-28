@@ -73,6 +73,7 @@ tf_mock = MagicMock()
 @pytest.fixture(autouse=True)
 def setup_mocks(monkeypatch):
     monkeypatch.setattr(federated_module, "fl", fl_mock, raising=False)
+    monkeypatch.setattr(federated_module, "_HAS_RAY", True)
     torch_mock = MagicMock()
     torch_mock.nn.Module = DummyTorchModule
     monkeypatch.setattr(federated_module, "torch", torch_mock, raising=False)
