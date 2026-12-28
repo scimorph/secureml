@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Union, Type
 import pandas as pd
 import numpy as np
 import io
+import os
 
 # --- Helper Class for Data Conversion ---
 
@@ -17,9 +18,12 @@ class _DataConverter:
     """Handles conversion between various data formats and pandas DataFrame."""
 
     def __init__(self, data: Any, columns: Optional[List[str]] = None):
+        if isinstance(data, os.PathLike):
+            data = os.fspath(data)
         self.original_data = data
         self.original_type = type(data)
         self.columns = columns
+        self._preserve_index: Optional[bool] = None
         self._check_optional_dependencies()
 
     def _check_optional_dependencies(self) -> None:
@@ -57,7 +61,8 @@ class _DataConverter:
                 raise ValueError(
                     f"Provided {len(self.columns)} column names for a NumPy array with {data.shape[1]} columns."
                 )
-            return pd.DataFrame(data, columns=self.columns)
+            # Arrays that mix text and numbers have the type object for all columns
+            return pd.DataFrame(data, columns=self.columns).infer_objects()
 
         # 5. List of Lists/Tuples (row-oriented)
         if isinstance(data, list) and data and isinstance(data[0], (list, tuple)):
@@ -91,7 +96,10 @@ class _DataConverter:
         # 8. PyArrow Table
         if self.pa and isinstance(data, self.pa.Table):
             self.original_type = self.pa.Table
-            return data.to_pandas()
+            df = data.to_pandas()
+            # PyArrow would store the gaps in the index left by removed rows as a new column
+            self._preserve_index = False if isinstance(df.index, pd.RangeIndex) else None
+            return df
 
         raise TypeError(
             f"Unsupported data type for anonymization: {self.original_type.__name__}"
@@ -141,7 +149,7 @@ class _DataConverter:
             )
         if self.pa:
             conversion_map[self.pa.Table] = lambda d: self.pa.Table.from_pandas(
-                self._mixed_columns_to_text(d)
+                self._mixed_columns_to_text(d), preserve_index=self._preserve_index
             )
 
         # Find the appropriate converter function
@@ -172,7 +180,7 @@ def anonymize(
     - list of dictionaries (e.g., [{'col1': 1}, {'col1': 2}])
     - dictionary of lists (e.g., {'col1': [1, 2]})
     - NumPy array (requires 'columns' argument)
-    - File path to a .csv or .json file
+    - File path (text or pathlib.Path) to a .csv or .json file
     - Polars DataFrame (if installed)
     - PyArrow Table (if installed)
 
@@ -698,6 +706,8 @@ def _apply_pseudonymization(
         format_pattern: Optional[Pattern[str]] = None,
     ) -> str:
         """Preserve the format of the original value in the pseudonym."""
+        if not preserve_format:
+            return pseudonym
         if not format_pattern:
             # Default patterns for common formats
             if re.match(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}$", original):
@@ -735,19 +745,20 @@ def _apply_pseudonymization(
         key: Optional[bytes] = None,
     ) -> str:
         """
-        Generate a format-preserving encrypted pseudonym using FF3-1 algorithm.
+        Generate a keyed pseudonym that has the format of the original value.
 
-        FF3-1 is a NIST-approved format-preserving encryption method that
-        preserves the format of the input data. This implementation uses a
-        simplified version of the algorithm.
+        This is a simplified Feistel construction, not FF1, FF3-1 or another standardized
+        algorithm. The pseudonym cannot be decrypted, and two values can get the same
+        pseudonym, which is likely if there are few possible values. Digits stay digits,
+        also in long numbers with spaces, hyphens or parentheses between the digits.
 
         Args:
             value: The value to encrypt
             format_pattern: Optional regex pattern to preserve specific formats
-            key: Encryption key (generates a random one if not provided)
+            key: Encryption key (loaded from the key manager if not provided)
 
         Returns:
-            A format-preserving encrypted version of the input value
+            The pseudonym
         """
         # If the value is too short or not suitable for FPE, use hash instead
         if len(value) < 4:
@@ -765,6 +776,18 @@ def _apply_pseudonymization(
             key = default_key_manager.get_encryption_key(
                 key_name=master_key_name, encoding="bytes"
             )
+
+        # Long numbers such as card numbers: replace the digits and keep the separators.
+        # _preserve_format would treat them as phone numbers and only return X's.
+        original = value
+        is_long_number = (
+            preserve_format
+            and not format_pattern
+            and re.match(r"^\+?[\d\s()-]{10,}$", value) is not None
+            and len(re.sub(r"\D", "", value)) >= 4
+        )
+        if is_long_number:
+            value = re.sub(r"\D", "", value)
 
         # Detect the type of data to preserve format appropriately
         if value.isdigit():
@@ -832,6 +855,10 @@ def _apply_pseudonymization(
         # Combine the halves and convert back to characters
         result_indices = left + right
         result = "".join(chars[idx % radix] for idx in result_indices)
+
+        if is_long_number:
+            new_digits = iter(result)
+            return re.sub(r"\d", lambda _: next(new_digits), original)
 
         # Preserve the original format
         return _preserve_format(value, result, format_pattern)
@@ -1163,9 +1190,16 @@ def _apply_data_masking(
         elif strategy == "regex":
             pattern = col_config.get("pattern", r"(.)(.*)(@.*)")
             replacement = col_config.get("replacement", r"\1***\3")
+            # The user did not choose the built-in patterns, so do not leave values that do
+            # not match them unmasked, e.g. an SSN without hyphens
+            is_built_in = col not in masking_rules and "pattern" in col_config
 
             masked_data[col] = masked_data[col].apply(
-                lambda x: _regex_mask(x, pattern, replacement) if pd.notna(x) else x
+                lambda x: x
+                if pd.isna(x)
+                else _character_mask(x)
+                if is_built_in and not re.search(pattern, str(x))
+                else _regex_mask(x, pattern, replacement)
             )
 
         elif strategy == "random":
@@ -1295,6 +1329,9 @@ def _apply_generalization(
         except ValueError:
             return series
 
+        if series.isna().all():
+            return series
+
         # Determine min and max bounds
         if min_bound is None:
             min_bound = math.floor(series.min() / range_size) * range_size
@@ -1317,8 +1354,11 @@ def _apply_generalization(
                 lower_str = f"{lower_bound:.{precision}f}"
                 upper_str = f"{upper_bound:.{precision}f}"
             else:
-                lower_str = str(int(lower_bound))
-                upper_str = str(int(upper_bound))
+                # Keep the decimals of a range such as 0.5-1, but write 10.0 as 10
+                lower_str, upper_str = (
+                    str(int(bound)) if bound == int(bound) else str(round(bound, 10))
+                    for bound in (lower_bound, upper_bound)
+                )
 
             if include_bounds:
                 return f"[{lower_str}-{upper_str})"
@@ -1377,7 +1417,7 @@ def _apply_generalization(
 
         Supports various binning strategies:
         - equal_width: Bins with equal width ranges
-        - equal_frequency: Bins with approximately equal number of records
+        - equal_frequency or quantile: Bins with approximately equal number of records
         - kmeans: Bins based on clusters identified by k-means
         """
         try:
@@ -1389,18 +1429,17 @@ def _apply_generalization(
         non_na_mask = ~series.isna()
         non_na_values = series[non_na_mask]
 
+        if non_na_values.nunique() <= 1:  # Nothing to divide into bins
+            return series.map(str, na_action="ignore")
+
         # Apply different binning strategies
         if strategy == "equal_width":
             bins = np.linspace(non_na_values.min(), non_na_values.max(), num_bins + 1)
             binned = pd.cut(series, bins=bins, labels=labels, include_lowest=True)
-        elif strategy == "equal_frequency":
+        elif strategy in ("equal_frequency", "quantile"):
             bins = np.percentile(non_na_values, np.linspace(0, 100, num_bins + 1))
             # Ensure unique bin edges
             bins = np.unique(bins)
-            if len(bins) <= 1:  # Handle case with all same values
-                return pd.Series(
-                    str(series.iloc[0]) if len(series) > 0 else "", index=series.index
-                )
 
             binned = pd.cut(series, bins=bins, labels=labels, include_lowest=True)
         elif strategy == "kmeans":
@@ -1511,7 +1550,8 @@ def _apply_generalization(
 
             # Apply precision
             if precision == 0:
-                return int(rounded)
+                # Cutting off the decimals would undo the rounding to a base such as 0.5
+                return int(rounded) if float(base).is_integer() else round(rounded, 10)
             else:
                 return round(rounded, precision)
 
@@ -1641,7 +1681,7 @@ def _apply_generalization(
         # Detect column data type for type-specific handling
         col_dtype = generalized_data[col].dtype
         is_numeric = pd.api.types.is_numeric_dtype(col_dtype)
-        is_datetime = pd.api.types.is_datetime64_dtype(col_dtype)
+        is_datetime = pd.api.types.is_datetime64_any_dtype(col_dtype)
         is_categorical = isinstance(col_dtype, pd.CategoricalDtype)
         is_string = pd.api.types.is_string_dtype(
             col_dtype

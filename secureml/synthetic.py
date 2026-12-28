@@ -6,6 +6,7 @@ the statistical properties of real data without containing sensitive information
 """
 
 import sys
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -20,11 +21,7 @@ try:
         TVAESynthesizer
     )
     from sdv.metadata import Metadata
-    from sdv.cag import (
-        FixedCombinations,
-        Inequality,
-        SingleTableProgrammableConstraint,
-    )
+    from sdv.cag import FixedCombinations, Inequality
     SDV_AVAILABLE = True
 except ImportError:
     SDV_AVAILABLE = False
@@ -35,27 +32,18 @@ except ImportError:
         )
     else:
         _SDV_INSTALL_HINT = "Please install it with 'pip install sdv'."
-else:
-    class _UniqueConstraint(SingleTableProgrammableConstraint):
-        """Reject sampled rows that repeat a combination of the given columns.
 
-        SDV 2 removed its built-in ``Unique`` constraint.
-        """
 
-        def __init__(self, column_names: List[str]):
-            self.column_names = column_names
+class _UniqueConstraint:
+    """Request that no combination of values in the given columns is repeated.
 
-        def transform(self, data: pd.DataFrame) -> pd.DataFrame:
-            return data
+    SDV 2 removed its built-in ``Unique`` constraint, so _sample_sdv enforces it. (An SDV
+    programmable constraint cannot: SDV samples several times to replace rejected rows and
+    never compares the new rows with the earlier ones.)
+    """
 
-        def get_updated_metadata(self, metadata: Any) -> Any:
-            return metadata
-
-        def reverse_transform(self, transformed_data: pd.DataFrame) -> pd.DataFrame:
-            return transformed_data
-
-        def is_valid(self, synthetic_data: pd.DataFrame) -> pd.Series:
-            return ~synthetic_data.duplicated(subset=self.column_names)
+    def __init__(self, column_names: List[str]):
+        self.column_names = column_names
 
 
 def generate_synthetic_data(
@@ -71,7 +59,10 @@ def generate_synthetic_data(
     Generate synthetic data based on a template dataset.
 
     Args:
-        template: Original dataset to mimic (DataFrame) or schema specification (Dict)
+        template: Original dataset to mimic (DataFrame) or schema specification (Dict), such as
+            {"columns": {"age": "int", "city": "category"}}. The types are "int", "float",
+            "bool", "category" and "datetime"; anything else gives text. A schema has no data
+            to learn from, so its values are random whatever the method, e.g. 0 to 100 for "int".
         num_samples: Number of synthetic samples to generate
         method: Generation method: 'simple', 'statistical', 'sdv-copula', 
                'sdv-ctgan', 'sdv-tvae', 'gan', or 'copula'
@@ -87,12 +78,17 @@ def generate_synthetic_data(
         DataFrame containing synthetic data
 
     Raises:
-        ValueError: If an unsupported generation method is specified
+        ValueError: If an unsupported generation method is specified, or a sensitive
+            column does not exist
         ImportError: If an SDV method is requested but SDV is not installed
     """
     # Set random seed for reproducibility if provided
     if seed is not None:
         np.random.seed(seed)
+        if SDV_AVAILABLE and method in ("sdv-ctgan", "sdv-tvae", "gan"):
+            # These models are trained with PyTorch, which SDV depends on
+            import torch
+            torch.manual_seed(seed)
         
     # Handle different types of templates
     if isinstance(template, dict):
@@ -125,6 +121,13 @@ def generate_synthetic_data(
     confidence_threshold = sensitivity_config.get("confidence_threshold", 0.5)
     auto_detect = sensitivity_config.get("auto_detect", True)
         
+    # A misspelled name would leave the real values of that column in the output
+    missing_cols = [col for col in sensitive_columns or [] if col not in template_df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"The following columns were not found in the data: {', '.join(map(str, missing_cols))}"
+        )
+
     # If no sensitive columns specified and auto-detect is enabled, try to identify them
     if sensitive_columns is None and auto_detect:
         sensitive_columns = _identify_sensitive_columns(
@@ -142,6 +145,9 @@ def generate_synthetic_data(
             f"Method '{method}' requires the SDV package. "
             f"{_SDV_INSTALL_HINT}"
         )
+        
+    if isinstance(template, dict) and method in ["simple", "statistical", "gan", "copula", *sdv_methods]:
+        return _generate_from_schema(template["columns"], num_samples)
         
     # Generate synthetic data using the specified method
     if method == "simple":
@@ -407,6 +413,49 @@ def _identify_sensitive_columns(
     return sensitive_columns
 
 
+def _generate_from_schema(columns: Dict[str, str], num_samples: int) -> pd.DataFrame:
+    """
+    Generate random values of the types in a schema. The columns are independent.
+
+    Args:
+        columns: Dictionary mapping column names to types
+        num_samples: Number of samples to generate
+
+    Returns:
+        DataFrame containing synthetic data
+    """
+    synthetic_data = pd.DataFrame(index=range(num_samples))
+    for col, col_type in columns.items():
+        values: Any
+        if col_type == "int":
+            values = np.random.randint(0, 101, num_samples, dtype="int64")
+        elif col_type == "float":
+            values = np.random.uniform(0, 100, num_samples)
+        elif col_type == "bool":
+            values = np.random.random(num_samples) < 0.5
+        elif col_type == "category":
+            values = pd.Categorical(
+                np.random.choice([f"Category {i}" for i in range(1, 6)], num_samples)
+            )
+        elif col_type in ("date", "datetime"):
+            values = pd.Timestamp("2000-01-01") + pd.to_timedelta(
+                np.random.randint(0, 365 * 25, num_samples), unit="D"
+            )
+        else:
+            # Many different values select the Faker provider for the column name
+            examples = pd.Series([str(i) for i in range(100)])
+            values = _generate_sensitive_values(col, examples, num_samples)
+        synthetic_data[col] = values
+    return synthetic_data
+
+
+def _create_faker() -> Faker:
+    """Create a Faker that follows NumPy's random seed, so that ``seed`` covers it."""
+    faker = Faker()
+    faker.seed_instance(int(np.random.randint(2**31 - 1)))
+    return faker
+
+
 def _generate_simple_synthetic(
     template: pd.DataFrame,
     num_samples: int,
@@ -426,7 +475,7 @@ def _generate_simple_synthetic(
         DataFrame containing synthetic data
     """
     synthetic_data = pd.DataFrame(columns=template.columns)
-    faker = Faker()
+    faker = _create_faker()
     
     # Generate synthetic data for each column
     for col in template.columns:
@@ -466,10 +515,14 @@ def _generate_simple_synthetic(
                     synthetic_data[col] = [
                         faker.date() for _ in range(num_samples)
                     ]
+                elif "ssn" in col.lower() or "social" in col.lower():
+                    synthetic_data[col] = [
+                        faker.ssn() for _ in range(num_samples)
+                    ]
                 else:
-                    # Default to random sampling of observed values with replacement
-                    synthetic_data[col] = np.random.choice(
-                        template[col].dropna(), num_samples, replace=True
+                    # Never fall back to the observed values: they are sensitive
+                    synthetic_data[col] = _generate_sensitive_values(
+                        col, template[col], num_samples
                     )
         else:
             # For non-sensitive columns, sample from observed distribution
@@ -512,6 +565,32 @@ def _sample_numeric(values: np.ndarray, num_samples: int) -> np.ndarray:
     return np.random.uniform(low[chosen], high[chosen])
 
 
+def _are_whole_days(dates: pd.Series) -> bool:
+    """Tell whether no date has a time of day."""
+    dates = dates.dropna()
+    return bool((dates == dates.dt.normalize()).all())
+
+
+def _match_correlations(
+    data: pd.DataFrame, columns: List[str], spearman: np.ndarray
+) -> None:
+    """
+    Reorder the values of each column, in place, to get the given rank correlations.
+
+    The new order comes from normal random numbers with these correlations (a Gaussian
+    copula). The values themselves do not change, so each column keeps its distribution.
+    """
+    target = 2 * np.sin(np.pi / 6 * np.nan_to_num(spearman))
+    np.fill_diagonal(target, 1.0)
+    # Correlations of incomplete data may not fit together; use the closest that do
+    eigenvalues, eigenvectors = np.linalg.eigh(target)
+    factor = eigenvectors * np.sqrt(np.clip(eigenvalues, 0, None))
+    scores = np.random.normal(size=(len(data), len(columns))) @ factor.T
+    ranks = scores.argsort(axis=0).argsort(axis=0)
+    for i, col in enumerate(columns):
+        data[col] = np.sort(data[col].to_numpy())[ranks[:, i]]
+
+
 def _generate_statistical_synthetic(
     template: pd.DataFrame,
     num_samples: int,
@@ -523,9 +602,12 @@ def _generate_statistical_synthetic(
     
     This function creates synthetic data that preserves:
     - Individual column distributions
-    - Correlations between variables (including categorical)
-    - Multivariate relationships
+    - Rank correlations between numeric columns
     - Data types and ranges
+    
+    Categorical, date, text and sensitive columns are generated independently of the
+    other columns. Missing numbers and dates are not reproduced. Text columns with many
+    different values are sampled from the real values unless they are sensitive.
     
     Args:
         template: Template dataset
@@ -533,23 +615,17 @@ def _generate_statistical_synthetic(
         sensitive_columns: Columns that contain sensitive data
         **kwargs: Additional parameters:
             - preserve_dtypes: Whether to preserve original data types (default: True)
-            - preserve_outliers: Whether to preserve outlier patterns (default: True)
+            - preserve_outliers: Has no effect at the moment, outliers are always kept
             - categorical_threshold: Max unique values to treat as categorical (default: 20)
-            - handle_skewness: Whether to handle skewed numerical distributions (default: True)
+            - handle_skewness: Has no effect at the moment, skewness is always kept
             - seed: Random seed for reproducibility
         
     Returns:
         DataFrame containing synthetic data
     """
-    import scipy.stats as stats
-    from sklearn.preprocessing import QuantileTransformer
-    from sklearn.mixture import GaussianMixture
-    
     # Extract parameters
     preserve_dtypes = kwargs.get("preserve_dtypes", True)
-    preserve_outliers = kwargs.get("preserve_outliers", True)
     categorical_threshold = kwargs.get("categorical_threshold", 20)
-    handle_skewness = kwargs.get("handle_skewness", True)
     seed = kwargs.get("seed", None)
     
     # Set random seed if provided
@@ -602,16 +678,13 @@ def _generate_statistical_synthetic(
     for col in date_cols:
         if not data[col].isna().all():
             # Convert to numeric (timestamps)
-            timestamps = data[col].astype('datetime64[s]').astype('int64')
-            
-            # Fit a kernel density
-            kde = stats.gaussian_kde(timestamps.dropna())
-            
-            # Sample from kde
-            sampled_timestamps = kde.resample(num_samples)[0]
+            timestamps = data[col].dropna().astype('datetime64[s]').astype('int64')
+            sampled_timestamps = _sample_numeric(timestamps.to_numpy(), num_samples)
             
             # Convert back to datetime
-            synthetic_data[col] = pd.to_datetime(sampled_timestamps, unit='s')
+            synthetic_data[col] = pd.to_datetime(sampled_timestamps.round(), unit='s')
+            if _are_whole_days(data[col]):
+                synthetic_data[col] = synthetic_data[col].dt.normalize()
     
     # Step 3: Handle categorical columns
     # Create a mapping of categorical columns to their distributions
@@ -627,15 +700,7 @@ def _generate_statistical_synthetic(
         for col in numeric_cols:
             values = template[col].dropna().values
             if len(values) > 1:
-                # Check for low variance
-                orig_std = template[col].std()
-                if orig_std < 1.0:  # Threshold for low variance
-                    # Get unique values and their probabilities
-                    unique, counts = np.unique(values, return_counts=True)
-                    probabilities = counts / len(values)
-                    synthetic_data[col] = np.random.choice(unique, num_samples, replace=True, p=probabilities)
-                else:
-                    synthetic_data[col] = _sample_numeric(values, num_samples)
+                synthetic_data[col] = _sample_numeric(values, num_samples)
                 
                 # Preserve integer dtype
                 if pd.api.types.is_integer_dtype(template[col]):
@@ -698,67 +763,11 @@ def _generate_statistical_synthetic(
     for col, values in sensitive_values.items():
         synthetic_data[col] = values
     
-    # Step 8: Post-processing - adjust synthetic data for better correlation preservation
-    # Use vine copula approach to adjust the numeric data based on joint distribution
+    # Step 8: Give the numeric columns the rank correlations of the original data
     if len(numeric_cols) >= 2:
-        try:
-            # Calculate the correlation matrix of the original data
-            orig_corr = data[numeric_cols].corr(method='spearman').values
-            # Calculate the correlation matrix of the synthetic data
-            synth_corr = synthetic_data[numeric_cols].corr(method='spearman').values
-            
-            # If correlations differ significantly, try to adjust synthetic data
-            if np.max(np.abs(orig_corr - synth_corr)) > 0.2:
-                from scipy.stats import rankdata
-                
-                # Get the ranks of synthetic data
-                synthetic_ranks = {}
-                for col in numeric_cols:
-                    synthetic_ranks[col] = rankdata(synthetic_data[col])
-                
-                # Create a sequence of adjusted columns
-                for i, target_col in enumerate(numeric_cols):
-                    if i == 0:
-                        continue  # Skip the first column as it's our anchor
-                    
-                    # Calculate the target ranks based on correlation with prior columns
-                    target_ranks = np.zeros(num_samples)
-                    for j in range(i):
-                        source_col = numeric_cols[j]
-                        # Skip if the correlation is too low
-                        if abs(orig_corr[i, j]) < 0.1:
-                            continue
-                        
-                        # Combine the ranks based on correlation strength
-                        weight = orig_corr[i, j]
-                        source_ranks = synthetic_ranks[source_col]
-                        
-                        # Adjust the target ranks based on source ranks and correlation
-                        if weight > 0:
-                            target_ranks += weight * source_ranks
-                        else:
-                            target_ranks += abs(weight) * (num_samples + 1 - source_ranks)
-                    
-                    # If we've made adjustments, reorder the target column
-                    if not np.all(target_ranks == 0):
-                        # Normalize the target ranks
-                        target_ranks = rankdata(target_ranks)
-                        
-                        # Get the values sorted
-                        sorted_values = np.sort(synthetic_data[target_col].values)
-                        
-                        # Create adjusted values
-                        adjusted_values = np.zeros(num_samples)
-                        for k in range(num_samples):
-                            idx = int((target_ranks[k] - 1) / num_samples * len(sorted_values))
-                            idx = min(idx, len(sorted_values) - 1)
-                            adjusted_values[k] = sorted_values[idx]
-                        
-                        # Update the synthetic data
-                        synthetic_data[target_col] = adjusted_values
-        except Exception:
-            # Ignore errors in the post-processing step
-            pass
+        _match_correlations(
+            synthetic_data, numeric_cols, data[numeric_cols].corr(method='spearman').to_numpy()
+        )
     
     # Step 9: Restore data types if requested
     if preserve_dtypes:
@@ -775,7 +784,7 @@ def _generate_statistical_synthetic(
                         # Ensure all synthetic values are in the original categories
                         orig_categories = data[col].cat.categories
                         synthetic_values = synthetic_data[col].values
-                        valid_mask = np.isin(synthetic_values, orig_categories)
+                        valid_mask = np.isin(synthetic_values, orig_categories) | pd.isna(synthetic_values)
                         if not np.all(valid_mask):
                             # Replace invalid values with random valid ones
                             invalid_indices = np.where(~valid_mask)[0]
@@ -783,7 +792,7 @@ def _generate_statistical_synthetic(
                                 orig_categories, size=len(invalid_indices)
                             )
                         synthetic_data[col] = pd.Categorical(
-                            synthetic_data[col], categories=orig_categories
+                            synthetic_data[col], categories=orig_categories, ordered=orig_dtype.ordered
                         )
                     elif str(orig_dtype) != str(synthetic_data[col].dtype):
                         synthetic_data[col] = synthetic_data[col].astype(orig_dtype)
@@ -806,7 +815,7 @@ def _generate_sensitive_values(col: str, data_series: pd.Series, num_samples: in
     Returns:
         Array of synthetic values for the sensitive column
     """
-    faker = Faker()
+    faker = _create_faker()
     col_lower = col.lower()
     dtype = data_series.dtype
     
@@ -920,12 +929,24 @@ def _generate_sdv_synthetic(
     # Create a copy of the template
     df = template.copy()
     
+    all_constraints = _create_sdv_constraints(constraints or [], df)
+    sdv_constraints = [c for c in all_constraints if not isinstance(c, _UniqueConstraint)]
+    unique_sets = [c.column_names for c in all_constraints if isinstance(c, _UniqueConstraint)]
+    
     # Handle sensitive columns if anonymization is requested
     faker_replacements: Dict[str, List[Any]] = {}
     if anonymize_fields:
         df, faker_replacements = _preprocess_sensitive_columns(
-            df, sensitive_columns, num_samples
+            df,
+            sensitive_columns,
+            num_samples,
+            unique_columns=[col for columns in unique_sets for col in columns],
         )
+        # The replacements of these columns are unique already
+        unique_sets = [
+            columns for columns in unique_sets
+            if not any(col in faker_replacements for col in columns)
+        ]
     
     # Create SDV metadata
     metadata = Metadata.detect_from_dataframes({"table": df})
@@ -936,12 +957,16 @@ def _generate_sdv_synthetic(
                 if col in df.columns:
                     metadata.update_column(col, sdtype="categorical")
     
-    sdv_constraints = _create_sdv_constraints(constraints or [], df)
-    
     # Select and initialize the appropriate synthesizer based on the type
     if synthesizer_type == "copula":
         synthesizer = GaussianCopulaSynthesizer(metadata, **kwargs)
     elif synthesizer_type == "ctgan":
+        batch_size, pac = kwargs.get("batch_size", 500), kwargs.get("pac", 10)
+        if batch_size % pac or batch_size % 2:
+            # CTGAN itself fails with an AssertionError without a message
+            raise ValueError(
+                f"batch_size must be an even number and a multiple of pac ({pac}) for CTGAN, not {batch_size}."
+            )
         synthesizer = CTGANSynthesizer(metadata, **kwargs)
     elif synthesizer_type == "tvae":
         synthesizer = TVAESynthesizer(metadata, **kwargs)
@@ -959,21 +984,76 @@ def _generate_sdv_synthetic(
     synthesizer.fit({"table": df})
     
     # Generate synthetic data
-    synthetic_data = synthesizer.sample(num_samples)["table"]
+    # With an inequality constraint, SDV adds a time of day to dates
+    date_columns = list(df.select_dtypes(include=["datetime", "datetimetz"]).columns)
+    if not all((df[col].dropna() == df[col].dropna().dt.normalize()).all() for col in date_columns):
+        date_columns = []
+    synthetic_data = _sample_sdv(synthesizer, num_samples, unique_sets, date_columns)
     
     # Restore sensitive columns with Faker-generated values if anonymized
     if anonymize_fields and faker_replacements:
         for col, values in faker_replacements.items():
             if col in synthetic_data.columns:
-                synthetic_data[col] = values
+                synthetic_data[col] = values[:len(synthetic_data)]
     
     return synthetic_data
+
+
+def _sample_sdv(
+    synthesizer: Any,
+    num_samples: int,
+    unique_sets: List[List[str]],
+    date_columns: List[str],
+) -> pd.DataFrame:
+    """
+    Sample from a fitted SDV synthesizer without repeating values in the given columns.
+    
+    Args:
+        synthesizer: Fitted SDV synthesizer
+        num_samples: Number of rows to sample
+        unique_sets: Lists of columns whose combined values must not be repeated
+        date_columns: Columns to which no time of day may be added
+        
+    Returns:
+        The sampled rows. These are fewer than num_samples, with a warning, if the
+        synthesizer does not produce enough different values.
+    """
+    def sample() -> pd.DataFrame:
+        rows = synthesizer.sample(num_samples)["table"]
+        for col in date_columns:
+            rows[col] = rows[col].dt.normalize()
+        return rows
+    
+    synthetic_data = sample()
+    if not unique_sets:
+        return synthetic_data
+    
+    rounds_without_progress = 0
+    num_unique = 0
+    while True:
+        for columns in unique_sets:
+            synthetic_data = synthetic_data.drop_duplicates(columns)
+        rounds_without_progress = (
+            0 if len(synthetic_data) > num_unique else rounds_without_progress + 1
+        )
+        num_unique = len(synthetic_data)
+        if num_unique >= num_samples:
+            break
+        if rounds_without_progress >= 5:
+            warnings.warn(
+                f"Only {num_unique} of {num_samples} synthetic rows could be generated "
+                f"without repeating values of the unique columns {unique_sets}."
+            )
+            break
+        synthetic_data = pd.concat([synthetic_data, sample()], ignore_index=True)
+    return synthetic_data.head(num_samples).reset_index(drop=True)
 
 
 def _preprocess_sensitive_columns(
     df: pd.DataFrame,
     sensitive_columns: List[str],
     num_samples: int,
+    unique_columns: Optional[List[str]] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, List[Any]]]:
     """
     Preprocess sensitive columns for SDV.
@@ -986,6 +1066,7 @@ def _preprocess_sensitive_columns(
         df: Original dataframe
         sensitive_columns: List of sensitive column names
         num_samples: Number of synthetic samples to generate
+        unique_columns: Columns whose generated values must not repeat
         
     Returns:
         Tuple containing:
@@ -994,11 +1075,12 @@ def _preprocess_sensitive_columns(
     """
     processed_df = df.copy()
     faker_replacements: Dict[str, List[Any]] = {}
-    faker = Faker()
+    base_faker = _create_faker()
     
     for col in sensitive_columns:
         if col in df.columns:
             # Generate appropriate faker values based on column name
+            faker: Any = base_faker.unique if col in (unique_columns or []) else base_faker
             if "name" in col.lower():
                 faker_replacements[col] = [faker.name() for _ in range(num_samples)]
             elif "email" in col.lower():
@@ -1086,6 +1168,9 @@ def _generate_gan_synthetic(
     
     Note: This method is now deprecated in favor of sdv-ctgan or sdv-tvae.
     
+    If SDV is installed, its CTGAN is used. The options below are translated: the batch size
+    becomes a multiple of 10, and data types are always preserved. Other options are passed on.
+    
     Args:
         template: Template dataset
         num_samples: Number of samples to generate
@@ -1105,6 +1190,15 @@ def _generate_gan_synthetic(
     # If SDV is available, use its CTGAN implementation
     if SDV_AVAILABLE:
         print("Using SDV's CTGAN implementation instead of custom GAN")
+        kwargs.pop("preserve_dtypes", None)
+        if "learning_rate" in kwargs:
+            learning_rate = kwargs.pop("learning_rate")
+            kwargs = {"generator_lr": learning_rate, "discriminator_lr": learning_rate, **kwargs}
+        if "noise_dim" in kwargs:
+            kwargs.setdefault("embedding_dim", kwargs.pop("noise_dim"))
+        if "batch_size" in kwargs and "pac" not in kwargs:
+            # CTGAN processes rows in packs of 10
+            kwargs["batch_size"] = max(10, round(kwargs["batch_size"] / 10) * 10)
         return _generate_sdv_synthetic(
             template, num_samples, sensitive_columns, synthesizer_type="ctgan", **kwargs
         )
@@ -1154,7 +1248,8 @@ def _generate_gan_synthetic(
             elif pd.api.types.is_datetime64_dtype(data[col]):
                 datetime_cols.append(col)
                 # Convert datetime to numeric (timestamp)
-                data[col] = data[col].astype('datetime64[s]').astype(np.int64)
+                timestamps = data[col].astype('datetime64[s]').astype(np.int64)
+                data[col] = timestamps.where(data[col].notna())
                 numeric_cols.append(col)
             else:
                 categorical_cols.append(col)
@@ -1333,6 +1428,8 @@ def _generate_gan_synthetic(
         for col in datetime_cols:
             if col in synthetic_df.columns:
                 synthetic_df[col] = pd.to_datetime(synthetic_df[col].astype(np.int64) * 10**9)
+                if _are_whole_days(template[col]):
+                    synthetic_df[col] = synthetic_df[col].dt.normalize()
         
         # Restore original dtypes if requested
         if preserve_dtypes:
@@ -1343,11 +1440,12 @@ def _generate_gan_synthetic(
                             categories = template[col].cat.categories
                             synthetic_df[col] = pd.Categorical(
                                 synthetic_df[col], 
-                                categories=categories
+                                categories=categories,
+                                ordered=dtype.ordered
                             )
                         elif pd.api.types.is_integer_dtype(dtype) and col not in datetime_cols:
                             synthetic_df[col] = synthetic_df[col].round().astype(dtype)
-                        elif not pd.api.types.is_datetime64_dtype(dtype) and col not in datetime_cols:
+                        elif pd.api.types.is_datetime64_dtype(dtype) or col not in datetime_cols:
                             synthetic_df[col] = synthetic_df[col].astype(dtype)
                     except (TypeError, ValueError):
                         # Skip if type conversion fails
@@ -1372,6 +1470,10 @@ def _generate_copula_synthetic(
     
     Note: This method is now deprecated in favor of sdv-copula.
     
+    If SDV is installed, its GaussianCopula is used, and kwargs are passed on to it. The
+    options below belong to SecureML's own implementation, which is used if SDV is missing
+    or if any of these options is given.
+    
     Args:
         template: Template dataset
         num_samples: Number of samples to generate
@@ -1381,15 +1483,27 @@ def _generate_copula_synthetic(
             - fit_method: Method for fitting copula (default: "ml")
             - preserve_dtypes: Whether to preserve original data types (default: True)
             - handle_missing: How to handle missing values (default: "mean")
-            - categorical_threshold: Max unique values to treat as categorical (default: 20)
+            - categorical_threshold: Numeric columns with at most this many different values
+              only get observed values (default: 20)
             - handle_skewness: Whether to handle skewed numerical distributions (default: True)
             - seed: Random seed for reproducibility
         
     Returns:
         DataFrame containing synthetic data
     """
+    own_options = {
+        "copula_type", "fit_method", "preserve_dtypes", "handle_missing",
+        "categorical_threshold", "handle_skewness", "seed",
+    }
+    other_options = sorted(set(kwargs) - own_options)
+    if SDV_AVAILABLE and other_options and len(other_options) < len(kwargs):
+        raise TypeError(
+            f"The SDV options {other_options} cannot be combined with "
+            f"{sorted(own_options & set(kwargs))}, which SDV does not support."
+        )
+
     # If SDV is available, use its GaussianCopula implementation
-    if SDV_AVAILABLE:
+    if SDV_AVAILABLE and not own_options & set(kwargs):
         print("Using SDV's GaussianCopula implementation instead of custom copula")
         return _generate_sdv_synthetic(
             template, 
@@ -1447,7 +1561,8 @@ def _generate_copula_synthetic(
             if pd.api.types.is_datetime64_dtype(data[col]):
                 datetime_cols.append(col)
                 # Convert datetime to numeric (timestamp)
-                data[col] = data[col].astype('datetime64[s]').astype(np.int64)
+                timestamps = data[col].astype('datetime64[s]').astype(np.int64)
+                data[col] = timestamps.where(data[col].notna())
                 numeric_cols.append(col)
             elif pd.api.types.is_numeric_dtype(data[col]):
                 numeric_cols.append(col)
@@ -1461,11 +1576,16 @@ def _generate_copula_synthetic(
             if data[col].isna().any():
                 if col in numeric_cols:
                     if handle_missing == 'mean':
-                        data[col] = data[col].fillna(data[col].mean())
+                        fill_value = data[col].mean()
                     elif handle_missing == 'median':
-                        data[col] = data[col].fillna(data[col].median())
+                        fill_value = data[col].median()
                     else:  # Default to 0
-                        data[col] = data[col].fillna(0)
+                        fill_value = 0
+                    if pd.api.types.is_bool_dtype(data[col]):
+                        fill_value = bool(round(fill_value))
+                    elif pd.api.types.is_integer_dtype(data[col]):
+                        fill_value = round(fill_value)  # Nullable integers refuse fractions
+                    data[col] = data[col].fillna(fill_value)
                 else:
                     # For categorical, use most frequent value
                     data[col] = data[col].fillna(data[col].mode()[0])
@@ -1482,7 +1602,8 @@ def _generate_copula_synthetic(
             categorical_mappers[col] = {'map': value_map, 'values': unique_values}
             
             # Transform to numeric
-            processed_data[col] = data[col].map(value_map)
+            # Mapping a categorical column gives missing codes if a category is unused
+            processed_data[col] = data[col].astype(object).map(value_map).astype(int)
         
         # Step 6: Add numeric columns directly
         for col in numeric_cols:
@@ -1533,6 +1654,10 @@ def _generate_copula_synthetic(
             # This is a simplified version using Spearman's correlation
             corr_matrix = processed_data.corr(method='spearman').values
         
+        # A constant column has no correlation (NaN): treat it as independent
+        corr_matrix = np.nan_to_num(np.atleast_2d(corr_matrix))
+        np.fill_diagonal(corr_matrix, 1.0)
+        
         # Step 11: Generate synthetic samples from the copula
         if copula_type == 'gaussian':
             # Generate samples from multivariate normal with the estimated correlation
@@ -1573,8 +1698,12 @@ def _generate_copula_synthetic(
             
             # Apply inverse CDF to transform uniform back to original distribution
             quantiles = synthetic_uniform_df[col].values
-            indices = (quantiles * len(original_values)).astype(int).clip(0, len(original_values) - 1)
-            synthetic_values = original_values[indices]
+            if template[col].nunique() > categorical_threshold:
+                # Take values between the observed ones instead of copying them
+                synthetic_values = np.quantile(original_values.astype(float), quantiles)
+            else:
+                indices = (quantiles * len(original_values)).astype(int).clip(0, len(original_values) - 1)
+                synthetic_values = original_values[indices]
             
             # Inverse transform if skewness was handled
             if col in transformers and handle_skewness:
@@ -1592,8 +1721,9 @@ def _generate_copula_synthetic(
             # Determine the number of categories
             num_categories = len(value_map)
             
-            # Create bins for the uniform values
-            bin_edges = np.linspace(0, 1, num_categories + 1)
+            # Create bins for the uniform values, as wide as each category is frequent
+            shares = np.bincount(processed_data[col], minlength=num_categories) / len(data)
+            bin_edges = np.concatenate([[0.0], np.cumsum(shares)])
             
             # Assign each uniform value to a category index
             indices = np.digitize(synthetic_uniform_df[col], bin_edges) - 1
@@ -1607,6 +1737,8 @@ def _generate_copula_synthetic(
         for col in datetime_cols:
             if col in synthetic_df.columns:
                 synthetic_df[col] = pd.to_datetime(synthetic_df[col].astype(np.int64) * 10**9)
+                if _are_whole_days(template[col]):
+                    synthetic_df[col] = synthetic_df[col].dt.normalize()
         
         # Step 15: Preserve original data types if requested
         if preserve_dtypes:
@@ -1617,11 +1749,12 @@ def _generate_copula_synthetic(
                             categories = template[col].cat.categories
                             synthetic_df[col] = pd.Categorical(
                                 synthetic_df[col], 
-                                categories=categories
+                                categories=categories,
+                                ordered=dtype.ordered
                             )
                         elif pd.api.types.is_integer_dtype(dtype) and col not in datetime_cols:
                             synthetic_df[col] = synthetic_df[col].round().astype(dtype)
-                        elif not pd.api.types.is_datetime64_dtype(dtype) and col not in datetime_cols:
+                        elif pd.api.types.is_datetime64_dtype(dtype) or col not in datetime_cols:
                             synthetic_df[col] = synthetic_df[col].astype(dtype)
                     except (TypeError, ValueError):
                         # Skip if type conversion fails
@@ -1632,4 +1765,4 @@ def _generate_copula_synthetic(
             if col in synthetic_df.columns:
                 synthetic_df[col] = _generate_sensitive_values(col, template[col], num_samples)
         
-        return synthetic_df 
+        return synthetic_df[list(template.columns)]

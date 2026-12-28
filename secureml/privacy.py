@@ -135,7 +135,6 @@ def _train_with_opacus(
     try:
         import torch
         from opacus import PrivacyEngine
-        from opacus.validators import ModuleValidator
     except ImportError:
         raise ImportError(
             "Opacus or PyTorch is not installed. "
@@ -177,8 +176,7 @@ def _train_with_opacus(
 
     # Create a DataLoader for training
     train_dataset = torch.utils.data.TensorDataset(
-        torch.tensor(x_train, dtype=torch.float32),
-        torch.tensor(y_train, dtype=torch.float32).reshape(-1, 1)
+        *_to_torch_tensors(x_train, y_train, criterion)
     )
     train_loader = torch.utils.data.DataLoader(
         train_dataset, 
@@ -190,8 +188,7 @@ def _train_with_opacus(
     val_loader = None
     if x_val is not None and y_val is not None:
         val_dataset = torch.utils.data.TensorDataset(
-            torch.tensor(x_val, dtype=torch.float32),
-            torch.tensor(y_val, dtype=torch.float32).reshape(-1, 1)  # Updated
+            *_to_torch_tensors(x_val, y_val, criterion)
         )
         val_loader = torch.utils.data.DataLoader(
             val_dataset,
@@ -200,8 +197,7 @@ def _train_with_opacus(
         )
 
     # Validate the model for DP training
-    if not ModuleValidator.is_valid(model):
-        model = ModuleValidator.fix(model)
+    model = _make_dp_compatible(model)
 
     # Setup optimizer
     optimizer_class = kwargs.get("optimizer", torch.optim.Adam)
@@ -254,6 +250,7 @@ def _train_with_opacus(
             # Forward pass
             optimizer.zero_grad()
             outputs = model(inputs)
+            _check_outputs_for_criterion(outputs, criterion)
             
             # Calculate loss
             loss = criterion(outputs, targets)
@@ -262,15 +259,15 @@ def _train_with_opacus(
             loss.backward()
             optimizer.step()
             
-            # Update metrics
-            train_loss += loss.item() * inputs.size(0)
-            _, predicted = torch.max(outputs.data, 1)
-            train_total += targets.size(0)
-            train_correct += (predicted == targets).sum().item()
+            # Update metrics. Poisson sampling can give an empty batch, whose loss is NaN
+            if inputs.size(0) > 0:
+                train_loss += loss.item() * inputs.size(0)
+                train_total += targets.size(0)
+                train_correct += _count_correct(outputs.detach(), targets, criterion)
         
         # Calculate average training metrics
-        train_loss = train_loss / train_total
-        train_accuracy = train_correct / train_total
+        train_loss = train_loss / max(train_total, 1)
+        train_accuracy = train_correct / max(train_total, 1)
         
         # Validation phase if validation data exists
         val_loss = 0.0
@@ -295,9 +292,8 @@ def _train_with_opacus(
                     
                     # Update metrics
                     val_loss += loss.item() * inputs.size(0)
-                    _, predicted = torch.max(outputs.data, 1)
                     val_total += targets.size(0)
-                    val_correct += (predicted == targets).sum().item()
+                    val_correct += _count_correct(outputs, targets, criterion)
             
             # Calculate average validation metrics
             val_loss = val_loss / val_total
@@ -322,21 +318,122 @@ def _train_with_opacus(
         
         # Print epoch results
         if verbose:
+            message = f"Epoch {epoch+1}/{epochs} - Loss: {train_loss:.4f}"
+            if _is_classification(criterion):
+                message += f" - Accuracy: {train_accuracy:.4f}"
             if val_loader is not None:
-                print(f"Epoch {epoch+1}/{epochs} - "
-                      f"Loss: {train_loss:.4f} - Accuracy: {train_accuracy:.4f} - "
-                      f"Val Loss: {val_loss:.4f} - Val Accuracy: {val_accuracy:.4f}")
-            else:
-                print(f"Epoch {epoch+1}/{epochs} - "
-                      f"Loss: {train_loss:.4f} - Accuracy: {train_accuracy:.4f}")
+                message += f" - Val Loss: {val_loss:.4f}"
+                if _is_classification(criterion):
+                    message += f" - Val Accuracy: {val_accuracy:.4f}"
+            print(message)
     
     # Get the privacy budget spent
     if hasattr(privacy_engine, "get_epsilon"):
         spent_epsilon = privacy_engine.get_epsilon(delta)
         if verbose:
-            print(f"Privacy budget spent (ε = {spent_epsilon:.4f}, δ = {delta})")
+            print(f"Privacy budget spent (epsilon = {spent_epsilon:.4f}, delta = {delta})")
     
     return model
+
+
+def _make_dp_compatible(model: Any) -> Any:
+    """
+    Replace layers that differential privacy does not allow, such as BatchNorm.
+
+    BatchNorm mixes the rows of a batch, so Opacus replaces it with GroupNorm. For small
+    BatchNorm1d layers it uses one group per feature. With table data each group then holds
+    a single number, which is always normalized to 0, and the model cannot learn. A single
+    group for all features works for table data as well as for sequences.
+
+    Returns:
+        The model itself if it needs no change, otherwise a changed copy
+    """
+    import torch
+    from opacus.validators import ModuleValidator
+
+    if ModuleValidator.is_valid(model):
+        return model
+
+    fixed_model = ModuleValidator.fix(model)
+    for name, module in model.named_modules():
+        if type(module) is not torch.nn.BatchNorm1d:
+            continue
+        replacement = fixed_model.get_submodule(name)
+        if not isinstance(replacement, torch.nn.GroupNorm):
+            continue  # Frozen layers are left alone
+        single_group = torch.nn.GroupNorm(1, module.num_features, affine=module.affine)
+        if module.affine:
+            single_group.to(replacement.weight.device)
+        if name == "":
+            return single_group
+        parent_name, _, child_name = name.rpartition(".")
+        setattr(fixed_model.get_submodule(parent_name), child_name, single_group)
+    return fixed_model
+
+
+def _uses_class_indices(criterion: Any) -> bool:
+    """Tell whether a loss expects one integer class index per row as its target."""
+    import torch
+
+    return isinstance(criterion, (torch.nn.CrossEntropyLoss, torch.nn.NLLLoss))
+
+
+def _is_classification(criterion: Any) -> bool:
+    """Tell whether accuracy makes sense for a loss."""
+    import torch
+
+    return _uses_class_indices(criterion) or isinstance(
+        criterion, (torch.nn.BCELoss, torch.nn.BCEWithLogitsLoss)
+    )
+
+
+def _to_torch_tensors(x: np.ndarray, y: np.ndarray, criterion: Any) -> Tuple[Any, Any]:
+    """
+    Convert features and labels to tensors in the form that the loss expects.
+
+    Losses over class indices get integer labels of shape (n,). All other losses get
+    float targets of shape (n, 1), like the output of a model with one output.
+    """
+    import torch
+
+    # A DataFrame with both float and boolean columns gives an object array
+    features = torch.tensor(np.asarray(x, dtype=np.float32))
+    labels = np.asarray(y, dtype=np.float32)
+    if _uses_class_indices(criterion):
+        if not np.array_equal(labels, np.round(labels)):
+            raise ValueError(
+                "Class labels must be integers from 0 to the number of classes minus 1, without "
+                "missing values. For regression, pass criterion=torch.nn.MSELoss()."
+            )
+        return features, torch.tensor(labels).long()
+    return features, torch.tensor(labels).reshape(-1, 1)
+
+
+def _check_outputs_for_criterion(outputs: Any, criterion: Any) -> None:
+    """Reject a single output with a loss over classes: it is always 0 and trains nothing."""
+    if _uses_class_indices(criterion) and outputs.shape[1] < 2:
+        raise ValueError(
+            f"{type(criterion).__name__} needs a model with one output per class, but the "
+            "model has a single output. For a binary classifier with one output, pass "
+            "criterion=torch.nn.BCEWithLogitsLoss(), or torch.nn.BCELoss() if the model "
+            "ends with a sigmoid. For regression, pass criterion=torch.nn.MSELoss()."
+        )
+
+
+def _count_correct(outputs: Any, targets: Any, criterion: Any) -> int:
+    """Count correct predictions in a batch. Returns 0 if the loss is not a classification loss."""
+    import torch
+
+    if not _is_classification(criterion):
+        return 0
+
+    if _uses_class_indices(criterion):
+        predicted = outputs.argmax(dim=1)
+    else:
+        # One output: a logit if the loss applies the sigmoid itself, else a probability
+        threshold = 0.0 if isinstance(criterion, torch.nn.BCEWithLogitsLoss) else 0.5
+        predicted = (outputs > threshold).long()
+    return int((predicted.reshape(-1) == targets.reshape(-1)).sum().item())
 
 
 def _prepare_data_for_torch(data: Union[pd.DataFrame, np.ndarray], **kwargs: Any) -> Tuple[np.ndarray, np.ndarray]:
@@ -530,7 +627,7 @@ def _train_with_tf_privacy(
                 # Print privacy budget spent
                 if "privacy_spent" in result:
                     privacy = result["privacy_spent"]
-                    print(f"Privacy budget spent (ε = {privacy['epsilon']:.4f}, δ = {privacy['delta']})")
+                    print(f"Privacy budget spent (epsilon = {privacy['epsilon']:.4f}, delta = {privacy['delta']})")
         else:
             raise RuntimeError("Training completed but model weights file not found")
             

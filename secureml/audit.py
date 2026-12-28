@@ -33,6 +33,13 @@ if not logger.handlers:
     logger.addHandler(console_handler)
 
 
+def _to_json(value: Any) -> Any:
+    """Convert values json cannot write, such as NumPy numbers and arrays."""
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    return str(value)
+
+
 class AuditTrail:
     """
     Class for managing audit trails in SecureML operations.
@@ -126,7 +133,7 @@ class AuditTrail:
         }
         
         # Log the event
-        self.logger.info(json.dumps(log_data))
+        self.logger.info(json.dumps(log_data, default=_to_json))
     
     def log_data_access(
         self, 
@@ -411,6 +418,13 @@ def audit_function(
     return decorator
 
 
+def _local_time(value: Union[str, datetime.datetime]) -> datetime.datetime:
+    """Parse an ISO time; times with an offset become local time, as in the logs."""
+    if isinstance(value, str):
+        value = datetime.datetime.fromisoformat(value)
+    return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
+
+
 def get_audit_logs(
     operation_id: Optional[str] = None,
     operation_name: Optional[str] = None,
@@ -424,13 +438,19 @@ def get_audit_logs(
     Args:
         operation_id: ID of the operation to retrieve logs for
         operation_name: Name of the operation to retrieve logs for
-        start_time: Start time for logs (ISO format)
-        end_time: End time for logs (ISO format)
+        start_time: Start time for logs (ISO format, local time unless it has an offset)
+        end_time: End time for logs (ISO format). A date alone means the start of that day
         log_dir: Directory containing audit logs
     
     Returns:
         List of audit log entries matching the criteria
+    
+    Raises:
+        ValueError: If start_time or end_time is not in ISO format
     """
+    # Compared as text, "2025-01-31 12:00" or times with an offset give wrong results
+    start = _local_time(start_time) if start_time else None
+    end = _local_time(end_time) if end_time else None
     log_dir = log_dir or DEFAULT_LOG_DIR
     
     if not os.path.exists(log_dir):
@@ -455,16 +475,26 @@ def get_audit_logs(
         with open(os.path.join(log_dir, filename), "r") as f:
             for line in f:
                 try:
-                    log_entry = json.loads(line.split(" - ")[-1])
+                    # Split off the time, logger and level only: the entry
+                    # itself may also contain " - "
+                    log_entry = json.loads(line.split(" - ", 3)[-1])
+                    
+                    # The file name of "train_model" also starts with "train_"
+                    if operation_name and log_entry.get(
+                        "operation_name", operation_name
+                    ) != operation_name:
+                        continue
                     
                     # Check if timestamp is in range
-                    if start_time and log_entry.get("timestamp", "") < start_time:
-                        continue
-                    if end_time and log_entry.get("timestamp", "") > end_time:
-                        continue
+                    if start or end:
+                        timestamp = _local_time(log_entry["timestamp"])
+                        if start and timestamp < start:
+                            continue
+                        if end and timestamp > end:
+                            continue
                     
                     logs.append(log_entry)
-                except (json.JSONDecodeError, IndexError):
+                except (ValueError, IndexError, KeyError):
                     # Skip malformed log entries
                     continue
     

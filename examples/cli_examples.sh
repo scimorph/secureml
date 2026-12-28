@@ -1,29 +1,56 @@
 #!/bin/bash
-# SecureML CLI Examples
-# This script demonstrates various ways to use the SecureML command-line interface
-# Note: This is an example script. Some commands require additional setup (like Vault).
+# SecureML CLI examples: runs the commands of the secureml command-line interface.
+#
+#   bash examples/cli_examples.sh
+#
+# It works in a temporary folder and deletes it at the end. It takes a few minutes, because every
+# command starts Python and loads the library again. Commands that need something that is not
+# there (Vault, SDV or TensorFlow, WeasyPrint, a spaCy model) are shown, but skipped with a message.
+# The people in the sample data are invented.
 
-# Set up colors for better readability
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+set -euo pipefail
 
-# Function to print section headers
+# Set up colors for better readability, but not in log files
+if [ -t 1 ]; then GREEN='\033[0;32m'; BLUE='\033[0;34m'; NC='\033[0m'; else GREEN=''; BLUE=''; NC=''; fi
+
 print_header() {
     echo -e "\n${BLUE}=============================================${NC}"
     echo -e "${BLUE}$1${NC}"
     echo -e "${BLUE}=============================================${NC}\n"
 }
 
-# Function to print commands before executing
+# Print a command, then run it. The script stops if it fails.
 run_command() {
-    echo -e "${GREEN}$1${NC}"
-    echo ""
-    # Uncomment the next line to actually execute the commands
-    # eval "$1"
-    echo "# Command output would appear here"
+    echo -e "${GREEN}\$ $1${NC}"
+    eval "$1"
     echo ""
 }
+
+# Print a command that is not run, and why
+show_command() {
+    echo -e "${GREEN}\$ $1${NC}"
+    echo -e "(not run: $2)\n"
+}
+
+fail() {
+    echo "ERROR: $1" >&2
+    exit 1
+}
+
+# Use secureml from the .venv folder of this repository, or else from the active environment.
+# Another version that is installed elsewhere may not have the same commands and fixes.
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$repo/.venv/bin:$repo/.venv/Scripts:$PATH"
+command -v secureml > /dev/null || fail "secureml not found. Activate its environment or run: pip install secureml"
+environment="$(dirname "$(command -v secureml)")"
+has_module() {
+    PATH="$environment:$PATH" python -c \
+        "import importlib.util, sys; sys.exit(importlib.util.find_spec('$1') is None)" 2> /dev/null
+}
+
+work="$(mktemp -d)"
+trap 'cd /; rm -rf "$work"' EXIT
+cd "$work"
 
 print_header "Basic Help Commands"
 run_command "secureml --help"
@@ -33,45 +60,49 @@ run_command "secureml anonymization --help"
 # ---------------------------------------------
 print_header "1. Anonymization Examples"
 
-# Create a sample dataset for the examples
-echo "# First, let's create a sample dataset"
-cat << 'EOF' > sample_data.csv
-id,name,age,zipcode,income,diagnosis,email
-1,John Smith,32,12345,75000,Hypertension,john.smith@example.com
-2,Jane Doe,45,12345,85000,Diabetes,jane.doe@example.com
-3,Bob Johnson,28,23456,65000,Asthma,bob.j@example.net
-4,Alice Williams,36,12345,95000,Migraine,alice.w@example.org
-5,Charlie Brown,41,34567,55000,Allergies,charlie@example.com
-6,Diana Prince,39,23456,125000,Anxiety,diana.p@example.net
-7,Ethan Hunt,44,34567,110000,Hypertension,ethan.h@example.org
-8,Fiona Green,29,45678,72000,Migraine,fiona.g@example.com
-9,George Miller,52,12345,92000,Diabetes,george.m@example.net
-10,Hannah Lee,33,23456,68000,Asthma,hannah.l@example.org
-EOF
-echo "sample_data.csv created."
-echo ""
+echo "# First, let's create a sample dataset with 300 invented patients"
+awk 'BEGIN {
+    split("12345 23456 34567", zip, " ")
+    split("Hypertension Diabetes Asthma Migraine Allergies Anxiety", diagnosis, " ")
+    print "id,name,age,zipcode,income,diagnosis,email"
+    x = 42
+    for (i = 1; i <= 300; i++) {
+        x = (x * 16807) % 2147483647; age = 25 + x % 40
+        x = (x * 16807) % 2147483647; z = zip[1 + x % 3]
+        x = (x * 16807) % 2147483647; income = 50000 + 500 * (x % 150)
+        x = (x * 16807) % 2147483647; d = diagnosis[1 + x % 6]
+        printf "%d,Patient %d,%d,%s,%d,%s,patient%d@example.com\n", i, i, age, z, income, d, i
+    }
+}' > sample_data.csv
+run_command "head -n 4 sample_data.csv"
 
-# Basic k-anonymity
-run_command "secureml anonymization k-anonymize sample_data.csv anonymized_data.csv \
-    --quasi-id age --quasi-id zipcode \
-    --sensitive diagnosis --sensitive income \
-    --k 3"
+# k-anonymize copies columns that are neither --quasi-id nor --sensitive without changes.
+# Columns that identify a person on their own (id, name, email) must be removed first.
+run_command "cut -d, -f3-6 sample_data.csv > without_names.csv"
 
-# Specify output format
-run_command "secureml anonymization k-anonymize sample_data.csv anonymized_data.json \
-    --quasi-id age --quasi-id zipcode \
-    --sensitive name --sensitive email \
-    --k 2 \
-    --format json"
+# Basic k-anonymity: every combination of age and zipcode is shared by at least 3 people.
+# --sensitive columns stay as they are.
+run_command "secureml anonymization k-anonymize without_names.csv anonymized_data.csv \
+--quasi-id age --quasi-id zipcode \
+--sensitive diagnosis --sensitive income \
+--k 3"
+run_command "head -n 4 anonymized_data.csv"
+smallest="$(tr -d '\r' < anonymized_data.csv | awk -F, 'NR > 1 { n[$1 "," $2]++ }
+    END { m = NR; for (g in n) if (n[g] < m) m = n[g]; print m }')"
+echo -e "Smallest group with the same age and zipcode: $smallest people\n"
+[ "$smallest" -ge 3 ] || fail "a group has fewer than 3 people"
+
+# Specify the output format. The extension of the output file does not select it.
+# Without --quasi-id, all columns that are not sensitive are treated as quasi-identifiers.
+run_command "secureml anonymization k-anonymize without_names.csv anonymized_data.json \
+--sensitive diagnosis --sensitive income \
+--k 5 \
+--format json"
 
 # ---------------------------------------------
 print_header "2. Compliance Checking Examples"
 
-# Basic compliance check
-run_command "secureml compliance check sample_data.csv \
-    --regulation GDPR"
-
-# Create a metadata file
+# The metadata and the model configuration are your own statements: the checks trust them.
 cat << 'EOF' > metadata.json
 {
     "description": "Patient health data",
@@ -84,17 +115,6 @@ cat << 'EOF' > metadata.json
     "consent_date": "2023-01-15"
 }
 EOF
-echo "metadata.json created."
-echo ""
-
-# Compliance check with metadata
-run_command "secureml compliance check sample_data.csv \
-    --regulation GDPR \
-    --metadata metadata.json \
-    --output gdpr_report.html \
-    --format html"
-
-# Create a model config file
 cat << 'EOF' > model_config.json
 {
     "model_type": "RandomForestClassifier",
@@ -108,39 +128,75 @@ cat << 'EOF' > model_config.json
     "model_storage_location": "EU"
 }
 EOF
-echo "model_config.json created."
-echo ""
+echo -e "metadata.json and model_config.json created.\n"
 
-# Compliance check with model config
-run_command "secureml compliance check sample_data.csv \
-    --regulation HIPAA \
-    --metadata metadata.json \
-    --model-config model_config.json \
-    --output hipaa_report.pdf \
-    --format pdf"
+# Without this language model, the command would download and install it
+check_compliance() {
+    if has_module en_core_web_sm; then
+        run_command "secureml compliance check $1"
+    else
+        show_command "secureml compliance check $1" "first run python -m spacy download en_core_web_sm"
+    fi
+}
+
+# Basic compliance check, with a summary on the screen
+check_compliance "sample_data.csv --regulation GDPR"
+
+# Compliance check with metadata
+check_compliance "sample_data.csv \
+--regulation GDPR \
+--metadata metadata.json \
+--output gdpr_report.html \
+--format html"
+
+# Compliance check with a model configuration. PDF needs WeasyPrint and its system libraries.
+if PATH="$environment:$PATH" python -c "import weasyprint" > /dev/null 2>&1; then
+    check_compliance "sample_data.csv \
+--regulation HIPAA \
+--metadata metadata.json \
+--model-config model_config.json \
+--output hipaa_report.pdf \
+--format pdf"
+else
+    show_command "secureml compliance check sample_data.csv --regulation HIPAA --metadata metadata.json \
+--model-config model_config.json --output hipaa_report.pdf --format pdf" "WeasyPrint does not work here"
+fi
 
 # ---------------------------------------------
 print_header "3. Synthetic Data Generation Examples"
 
-# Basic synthetic data generation
+# Naming the sensitive columns is the safest way: they get invented values. Text columns
+# that are not sensitive are filled with values from the original data.
 run_command "secureml synthetic generate sample_data.csv synthetic_data.csv \
-    --method statistical \
-    --samples 100"
+--method statistical \
+--sensitive name --sensitive email \
+--samples 100"
+run_command "head -n 4 synthetic_data.csv"
+if cut -d, -f7 sample_data.csv | tail -n +2 | grep -qFf - synthetic_data.csv; then
+    fail "a real e-mail address is in the synthetic data"
+fi
 
-# Synthetic data with auto-detection of sensitive columns
+# Automatic detection of sensitive columns. Check the list that it prints: a text column that is
+# missing from it keeps real values. With this high confidence threshold, "name" is not detected,
+# so synthetic_data2.csv is not fit for sharing.
 run_command "secureml synthetic generate sample_data.csv synthetic_data2.csv \
-    --method statistical \
-    --auto-detect-sensitive \
-    --sensitivity-confidence 0.7 \
-    --samples 150"
+--method statistical \
+--auto-detect-sensitive \
+--sensitivity-confidence 0.7 \
+--samples 150"
 
-# Synthetic data with explicit sensitive columns and GAN method
-run_command "secureml synthetic generate sample_data.csv synthetic_data3.csv \
-    --method gan \
-    --sensitive name --sensitive email --sensitive diagnosis \
-    --epochs 200 --batch-size 16 \
-    --samples 200 \
-    --format parquet"
+# The GAN method uses SDV, or TensorFlow if SDV is not installed. Real use needs far more epochs.
+gan="secureml synthetic generate sample_data.csv synthetic_data3.parquet \
+--method gan \
+--sensitive name --sensitive email --sensitive diagnosis \
+--epochs 20 --batch-size 16 \
+--samples 200 \
+--format parquet"
+if has_module sdv || has_module tensorflow; then
+    run_command "$gan"
+else
+    show_command "$gan" "neither SDV nor TensorFlow is installed"
+fi
 
 # ---------------------------------------------
 print_header "4. Regulation Presets Examples"
@@ -148,20 +204,21 @@ print_header "4. Regulation Presets Examples"
 # List available presets
 run_command "secureml presets list"
 
-# Show GDPR preset
-run_command "secureml presets show gdpr"
+# Show the GDPR preset (only the beginning, as it is long)
+run_command "secureml presets show gdpr > gdpr_preset.json; head -n 12 gdpr_preset.json"
 
-# Extract specific field from a preset
+# Extract a specific field from a preset
 run_command "secureml presets show gdpr --field personal_data_identifiers"
 
-# Save preset to a file
+# Save a preset to a file
 run_command "secureml presets show hipaa --output hipaa_preset.json"
+[ -s hipaa_preset.json ] || fail "hipaa_preset.json was not written"
 
 # ---------------------------------------------
 print_header "5. Isolated Environment Examples"
 
-# Setup TensorFlow Privacy environment
-run_command "secureml environments setup-tf-privacy"
+# Set up a separate environment for TensorFlow Privacy
+show_command "secureml environments setup-tf-privacy" "it downloads and installs TensorFlow"
 
 # Get environment info
 run_command "secureml environments info"
@@ -169,51 +226,40 @@ run_command "secureml environments info"
 # ---------------------------------------------
 print_header "6. Key Management Examples"
 
-# These examples require HashiCorp Vault to be set up
-# The commands below are for demonstration only
-
-# Configure Vault connection
-run_command "secureml keys configure-vault \
-    --vault-url https://vault.example.com:8200 \
-    --vault-token hvs.example_token \
-    --vault-path secureml \
-    --test-connection"
-
-# Using environment variables (safer approach)
-run_command "export SECUREML_VAULT_URL=https://vault.example.com:8200"
-run_command "export SECUREML_VAULT_TOKEN=hvs.example_token"
-
-# Generate a new encryption key
-run_command "secureml keys generate-key \
-    --key-name patient_data_key \
-    --length 32 \
-    --encoding hex"
-
-# Retrieve a key
-run_command "secureml keys get-key \
-    --key-name patient_data_key \
-    --encoding base64"
+# These commands need a HashiCorp Vault server. Pass the token in an environment variable:
+# with --vault-token, it would end up in the shell history and the list of processes.
+keys=(
+    "secureml keys configure-vault --vault-path secureml --test-connection"
+    "secureml keys generate-key --key-name patient_data_key --length 32 --encoding hex"
+    "secureml keys get-key --key-name patient_data_key --encoding base64"
+)
+echo -e "# The first command only tests the connection. The last one prints the key on the screen.\n"
+for command in "${keys[@]}"; do
+    show_command "$command" "set SECUREML_VAULT_URL and SECUREML_VAULT_TOKEN and run it yourself"
+done
 
 # ---------------------------------------------
 print_header "7. End-to-End Example Workflow"
 
-run_command "# 1. Check compliance of the original dataset"
-run_command "secureml compliance check sample_data.csv --regulation GDPR --output compliance_original.html --format html"
-run_command ""
-run_command "# 2. Anonymize the dataset for safe processing"
-run_command "secureml anonymization k-anonymize sample_data.csv anonymized_for_processing.csv --quasi-id age --quasi-id zipcode --sensitive diagnosis --sensitive income --k 3"
-run_command ""
-run_command "# 3. Check compliance of the anonymized dataset"
-run_command "secureml compliance check anonymized_for_processing.csv --regulation GDPR --output compliance_anonymized.html --format html"
-run_command ""
-run_command "# 4. Generate synthetic data for sharing with researchers"
-run_command "secureml synthetic generate anonymized_for_processing.csv synthetic_for_sharing.csv --method statistical --auto-detect-sensitive --samples 200"
-run_command ""
-run_command "# 5. Final compliance check on the synthetic data"
-run_command "secureml compliance check synthetic_for_sharing.csv --regulation GDPR --output compliance_synthetic.html --format html"
+echo "# 1. Check the original dataset"
+check_compliance "sample_data.csv --regulation GDPR --output compliance_original.json"
+echo "# 2. Remove direct identifiers and make the rest k-anonymous"
+run_command "cut -d, -f3-6 sample_data.csv > prepared.csv"
+run_command "secureml anonymization k-anonymize prepared.csv anonymized_for_processing.csv \
+--quasi-id age --quasi-id zipcode --sensitive diagnosis --sensitive income --k 3"
+echo "# 3. Check the anonymized dataset"
+check_compliance "anonymized_for_processing.csv --regulation GDPR --metadata metadata.json \
+--output compliance_anonymized.json"
+echo "# 4. Generate synthetic data from it for researchers"
+run_command "secureml synthetic generate anonymized_for_processing.csv synthetic_for_sharing.csv \
+--method statistical --samples 200"
+echo "# 5. Check the synthetic data"
+check_compliance "synthetic_for_sharing.csv --regulation GDPR --metadata metadata.json \
+--output compliance_synthetic.json"
+if [ -f compliance_original.json ]; then
+    run_command "grep issues_count compliance_original.json compliance_anonymized.json compliance_synthetic.json"
+fi
 
-# Cleanup temporary files (uncomment if actually running the script)
-# echo "Cleaning up temporary files..."
-# rm -f sample_data.csv metadata.json model_config.json
-
+echo "A check without issues means that these heuristics found nothing. It does not prove that the"
+echo "data is anonymous or that its use is legal. Rare or extreme values can still point to people."
 echo -e "\nAll examples completed."

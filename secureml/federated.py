@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from secureml.privacy import _check_outputs_for_criterion, _count_correct, _to_torch_tensors
+
 logger = logging.getLogger(__name__)
 
 # Placeholder for optional imports
@@ -30,7 +32,6 @@ try:
     import flwr as fl
     from flwr.common import EvaluateIns, EvaluateRes, FitIns, FitRes, Parameters
     from flwr.server.client_proxy import ClientProxy
-    print("Flower imported")
     _HAS_FLOWER = True
 except ImportError:
     pass
@@ -149,7 +150,10 @@ def train_federated(
         config: Configuration for federated learning
         framework: ML framework to use ('pytorch', 'tensorflow', or 'auto' to detect)
         model_save_path: Path to save the final federated model
-        **kwargs: Additional parameters passed to client and server setup functions
+        **kwargs: Additional parameters passed to client and server setup functions.
+                 For PyTorch these include loss_fn (default: CrossEntropyLoss, which needs
+                 one output per class; for regression pass torch.nn.MSELoss()), optimizer
+                 (a class), learning_rate, batch_size and epochs
 
     Returns:
         The trained federated model. This is the model passed in, updated in place.
@@ -518,6 +522,35 @@ def _get_noise_multiplier(
     )
 
 
+def _float_target_losses() -> Tuple[type, ...]:
+    """Get the loss classes that compare a model with one output with float targets."""
+    return (
+        torch.nn.BCELoss,
+        torch.nn.BCEWithLogitsLoss,
+        torch.nn.MSELoss,
+        torch.nn.L1Loss,
+        torch.nn.SmoothL1Loss,
+        torch.nn.HuberLoss,
+    )
+
+
+def _to_pytorch_tensors(x: np.ndarray, y: np.ndarray, loss_fn: Any) -> Tuple[Any, Any]:
+    """
+    Convert features and targets to tensors in the form that the loss expects.
+
+    Regression and binary losses get float targets of shape (n, 1), like the output of
+    the model. Other losses, including custom functions, get targets of shape (n,): integer
+    class labels, or floats if the targets have decimals, which would otherwise be cut off.
+    """
+    if isinstance(loss_fn, (*_float_target_losses(), torch.nn.CrossEntropyLoss, torch.nn.NLLLoss)):
+        return _to_torch_tensors(x, y, loss_fn)
+    features = torch.tensor(np.asarray(x, dtype=np.float32))
+    labels = np.asarray(y, dtype=np.float64)
+    if np.array_equal(labels, np.round(labels)):
+        return features, torch.tensor(labels).long()
+    return features, torch.tensor(labels, dtype=torch.float32)
+
+
 def _create_pytorch_client(
     model: Any,
     data: Union[pd.DataFrame, np.ndarray],
@@ -633,13 +666,13 @@ def _create_pytorch_client(
         if not ModuleValidator.is_valid(model):
             model = ModuleValidator.fix(model)
 
+    # Setup loss function
+    loss_fn = kwargs.get("loss_fn", torch.nn.CrossEntropyLoss())
+
     # Create a PyTorch DataLoader
     batch_size = kwargs.get("batch_size", 32)
     train_loader = torch.utils.data.DataLoader(
-        torch.utils.data.TensorDataset(
-            torch.tensor(x_train, dtype=torch.float32),
-            torch.tensor(y_train, dtype=torch.long)
-        ),
+        torch.utils.data.TensorDataset(*_to_pytorch_tensors(x_train, y_train, loss_fn)),
         batch_size=batch_size,
         shuffle=True
     )
@@ -647,10 +680,7 @@ def _create_pytorch_client(
     test_loader = None
     if x_test is not None and y_test is not None:
         test_loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(
-                torch.tensor(x_test, dtype=torch.float32),
-                torch.tensor(y_test, dtype=torch.long)
-            ),
+            torch.utils.data.TensorDataset(*_to_pytorch_tensors(x_test, y_test, loss_fn)),
             batch_size=batch_size,
             shuffle=False
         )
@@ -658,9 +688,6 @@ def _create_pytorch_client(
     # Create optimizer
     optimizer_class = kwargs.get("optimizer", torch.optim.Adam)
     optimizer = optimizer_class(model.parameters(), lr=kwargs.get("learning_rate", 0.001))
-    
-    # Setup loss function
-    loss_fn = kwargs.get("loss_fn", torch.nn.CrossEntropyLoss())
 
     # Epochs that the privacy budget still allows, or None before private training starts
     remaining_epochs: Optional[int] = None
@@ -805,6 +832,7 @@ def _create_pytorch_client(
                 for inputs, targets in train_loader:
                     optimizer.zero_grad()
                     outputs = model(inputs)
+                    _check_outputs_for_criterion(outputs, loss_fn)
                     loss = loss_fn(outputs, targets)
                     loss.backward()
                     optimizer.step()
@@ -829,9 +857,12 @@ def _create_pytorch_client(
                 for inputs, targets in test_loader:
                     outputs = model(inputs)
                     loss += loss_fn(outputs, targets).item()
-                    _, predicted = torch.max(outputs, 1)
                     total += targets.size(0)
-                    correct += (predicted == targets).sum().item()
+                    if isinstance(loss_fn, _float_target_losses()):
+                        correct += _count_correct(outputs, targets, loss_fn)
+                    else:
+                        _, predicted = torch.max(outputs, 1)
+                        correct += (predicted == targets).sum().item()
 
             accuracy = correct / total if total > 0 else 0.0
             avg_loss = loss / len(test_loader) if len(test_loader) > 0 else 0.0

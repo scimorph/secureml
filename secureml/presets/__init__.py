@@ -54,7 +54,7 @@ def load_preset(regulation: str) -> Dict[str, Any]:
     preset_path = os.path.join(PRESET_DIR, f"{regulation}.yaml")
     
     try:
-        with open(preset_path, 'r') as f:
+        with open(preset_path, 'r', encoding='utf-8') as f:
             preset_data = yaml.safe_load(f)
     except FileNotFoundError:
         raise FileNotFoundError(
