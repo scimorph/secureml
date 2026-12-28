@@ -97,6 +97,21 @@ class _DataConverter:
             f"Unsupported data type for anonymization: {self.original_type.__name__}"
         )
 
+    @staticmethod
+    def _mixed_columns_to_text(df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Convert columns that mix text with other values to text.
+
+        Replacing only some values, e.g. by "[SUPPRESSED]", causes such columns.
+        Polars and PyArrow only support one type per column.
+        """
+        df = df.copy()
+        for col in df.columns[df.dtypes == object]:
+            is_text = df[col].dropna().map(lambda value: isinstance(value, str))
+            if is_text.any() and not is_text.all():
+                df[col] = df[col].map(str, na_action="ignore")
+        return df
+
     def from_dataframe(self, df: pd.DataFrame) -> Any:
         """Converts a pandas DataFrame back to the original input format."""
 
@@ -121,9 +136,13 @@ class _DataConverter:
 
         # Add optional dependency conversions
         if self.pl:
-            conversion_map[self.pl.DataFrame] = lambda d: self.pl.from_pandas(d)
+            conversion_map[self.pl.DataFrame] = lambda d: self.pl.from_pandas(
+                self._mixed_columns_to_text(d)
+            )
         if self.pa:
-            conversion_map[self.pa.Table] = lambda d: self.pa.Table.from_pandas(d)
+            conversion_map[self.pa.Table] = lambda d: self.pa.Table.from_pandas(
+                self._mixed_columns_to_text(d)
+            )
 
         # Find the appropriate converter function
         # We check with issubclass for robustness (e.g., list of dicts vs. list of lists)
@@ -442,6 +461,56 @@ def _identify_sensitive_columns(data: pd.DataFrame) -> List[str]:
     return sensitive_columns
 
 
+_MAX_NUMERIC_LEVEL = 5
+_DATE_LEVELS = ["exact", "month", "year", "decade", "all"]
+
+
+def _generalize_numbers(values: pd.Series, level: int, strategy: str) -> pd.Series:
+    """Group numbers into 10 ** (_MAX_NUMERIC_LEVEL - level) ranges; level 0 keeps them."""
+    if level == 0:
+        return values
+    numbers = pd.Series(
+        values.astype("Float64").to_numpy(dtype=float, na_value=np.nan), index=values.index
+    )
+    n_bins = 10 ** (_MAX_NUMERIC_LEVEL - level)
+    low, high = numbers.min(), numbers.max()
+    if not low < high:
+        return numbers
+    if strategy == "equal_width":
+        width = (high - low) / n_bins
+        # The maximum belongs to the last range instead of a range of its own
+        return np.floor((numbers - low) / width).clip(upper=n_bins - 1) * width + low
+    if strategy == "equal_frequency":
+        bins = np.unique(np.percentile(numbers.dropna(), np.linspace(0, 100, n_bins + 1)))
+        middles = (bins[:-1] + bins[1:]) / 2
+        ranges = pd.cut(numbers, bins=bins, labels=False, include_lowest=True)
+        return ranges.map(dict(enumerate(middles)))
+    return numbers
+
+
+def _generalize_dates(values: pd.Series, level: int) -> pd.Series:
+    """Reduce the precision of dates to the given index of _DATE_LEVELS."""
+    precision = _DATE_LEVELS[level]
+    if precision == "exact":
+        return values
+    if precision == "month":
+        labels = values.dt.strftime("%Y-%m")
+    elif precision == "year":
+        labels = values.dt.strftime("%Y")
+    elif precision == "decade":
+        labels = values.dt.strftime("%Y").str[:3] + "0s"
+    else:
+        labels = pd.Series("[GENERALIZED]", index=values.index)
+    return labels.astype(object).where(values.notna(), "[UNKNOWN]")
+
+
+def _group_sizes(data: pd.DataFrame, columns: List[str]) -> pd.Series:
+    """Get the number of records that share the values of each record in the columns."""
+    # Without dropna=False, records with missing values would not be counted at all
+    groups = data.groupby(columns, dropna=False, observed=True, sort=False)
+    return groups[columns[0]].transform("size")
+
+
 def _apply_k_anonymity(
     data: pd.DataFrame,
     sensitive_columns: List[str],
@@ -459,6 +528,11 @@ def _apply_k_anonymity(
     K-anonymity ensures that each combination of quasi-identifier values appears
     at least k times in the dataset, making it difficult to re-identify individuals.
 
+    Numbers are grouped into ranges, dates into months, years or decades, and values of
+    any other type into groups of rare values. Records that remain in groups smaller than k
+    have their quasi-identifiers replaced by "[SUPPRESSED]", or are removed if there are
+    fewer than k of them.
+
     Args:
         data: The dataset to anonymize
         sensitive_columns: Columns containing sensitive information that should be preserved
@@ -470,310 +544,94 @@ def _apply_k_anonymity(
         numeric_generalization_strategy: Strategy for generalizing numeric columns
             Options: "equal_width", "equal_frequency", "mdlp"
         max_generalization_iterations: Maximum number of generalization iterations
-        suppression_threshold: Maximum fraction of records that can be suppressed
+        suppression_threshold: Stop generalizing once at most this fraction of records
+            would have to be suppressed. More are suppressed if the iterations run out.
         **kwargs: Additional parameters
 
     Returns:
         The k-anonymized dataset
     """
-    import numpy as np
-    from collections import defaultdict
-
-    # Make a copy of the dataset to avoid modifying the original
-    anonymized_data = data.copy()
-
     # If quasi-identifiers are not provided, use all non-sensitive columns
     if quasi_identifier_columns is None:
         quasi_identifier_columns = [
-            col for col in anonymized_data.columns if col not in sensitive_columns
+            col for col in data.columns if col not in sensitive_columns
         ]
+    qi_columns = list(quasi_identifier_columns)
+    result_data = data.copy()
+    if not qi_columns or data.empty:
+        return result_data
 
-    # Separate categorical and numerical quasi-identifiers
-    categorical_qi = []
-    for col in quasi_identifier_columns:
-        # True for object columns and for the str dtype that pandas 3 infers
-        is_text = pd.api.types.is_string_dtype(anonymized_data[col].dtype)
-        is_categorical = isinstance(anonymized_data[col].dtype, pd.CategoricalDtype)
-        if is_text or is_categorical:
-            categorical_qi.append(col)
+    custom_groups = categorical_generalization_levels or {}
+    levels: Dict[str, int] = {}
+    max_levels: Dict[str, int] = {}
+    category_groups: Dict[str, Dict[Any, str]] = {}
+    for col in qi_columns:
+        dtype = data[col].dtype
+        if col in custom_groups:
+            category_groups[col] = dict(custom_groups[col])
+        elif pd.api.types.is_datetime64_any_dtype(dtype):
+            levels[col], max_levels[col] = 0, len(_DATE_LEVELS) - 1
+        elif pd.api.types.is_numeric_dtype(dtype):
+            levels[col], max_levels[col] = 0, _MAX_NUMERIC_LEVEL
+        else:
+            # Text, categories and anything else, such as durations.
+            # Values that occur fewer than k times are grouped together.
+            category_groups[col] = {
+                value: str(value) if count >= k else "[GENERALIZED]"
+                for value, count in data[col].astype(object).value_counts().items()
+            }
 
-    numerical_qi = [
-        col
-        for col in quasi_identifier_columns
-        if pd.api.types.is_numeric_dtype(anonymized_data[col])
-        and col not in categorical_qi
-    ]
+    def generalize(col: str) -> pd.Series:
+        """Apply the current level of generalization to a column of the original data."""
+        if col in category_groups:
+            groups = data[col].astype(object).map(category_groups[col])
+            return groups.astype(object).where(groups.notna(), "[UNKNOWN]")
+        if pd.api.types.is_datetime64_any_dtype(data[col].dtype):
+            return _generalize_dates(data[col], levels[col])
+        return _generalize_numbers(data[col], levels[col], numeric_generalization_strategy)
 
-    # Create default categorical generalization levels if not provided
-    if categorical_generalization_levels is None:
-        categorical_generalization_levels = {}
-        for col in categorical_qi:
-            # Count frequencies of each value
-            value_counts = anonymized_data[col].value_counts()
+    for col in qi_columns:
+        result_data[col] = generalize(col)
 
-            # Create generalization levels based on frequency
-            # Values with counts < k are grouped together
-            generalization_map = {}
-            for value, count in value_counts.items():
-                if count >= k:
-                    generalization_map[value] = str(value)
-                else:
-                    generalization_map[value] = "[GENERALIZED]"
-
-            categorical_generalization_levels[col] = generalization_map
-
-    # Track if we've achieved k-anonymity
-    k_anonymity_achieved = False
-
-    # Initial generalization levels for numeric columns (0 = no generalization)
-    numeric_generalization_levels = {col: 0 for col in numerical_qi}
-
-    # Maximum generalization levels for numeric columns
-    max_numeric_levels = 5  # We'll allow up to 5 levels of generalization
-
-    # Set of suppressed rows (indices)
-    suppressed_indices = set()
-
-    # Iterative generalization process
     for iteration in range(max_generalization_iterations):
-        if k_anonymity_achieved:
+        if (_group_sizes(result_data, qi_columns) < k).mean() <= suppression_threshold:
             break
 
-        # Apply current generalizations
-        generalized_data = anonymized_data.copy()
-
-        # Apply categorical generalizations
-        for col in categorical_qi:
-            if col in categorical_generalization_levels:
-                generalized_data[col] = (
-                    generalized_data[col]
-                    .map(categorical_generalization_levels[col])
-                    .fillna("[UNKNOWN]")
-                )
-
-        # Apply numeric generalizations based on current levels
-        for col in numerical_qi:
-            level = numeric_generalization_levels[col]
-            if level > 0:
-                # Calculate bin width based on level
-                if numeric_generalization_strategy == "equal_width":
-                    col_min = generalized_data[col].min()
-                    col_max = generalized_data[col].max()
-                    bin_width = (col_max - col_min) / (
-                        10 ** (max_numeric_levels - level)
-                    )
-
-                    # Apply binning
-                    generalized_data[col] = (
-                        np.floor((generalized_data[col] - col_min) / bin_width)
-                        * bin_width
-                        + col_min
-                    )
-                elif numeric_generalization_strategy == "equal_frequency":
-                    # Use quantile-based binning
-                    n_bins = 10 ** (max_numeric_levels - level)
-                    bins = np.unique(
-                        np.percentile(
-                            generalized_data[col].dropna(),
-                            np.linspace(0, 100, n_bins + 1),
-                        )
-                    )
-                    bin_labels = [
-                        (bins[i] + bins[i + 1]) / 2 for i in range(len(bins) - 1)
-                    ]
-
-                    generalized_data[col] = pd.cut(
-                        generalized_data[col],
-                        bins=bins,
-                        labels=bin_labels,
-                        include_lowest=True,
-                    )
-
-        # Count frequencies of each quasi-identifier combination
-        qi_columns = categorical_qi + numerical_qi
-        equivalence_classes = generalized_data.groupby(qi_columns).size()
-
-        # Identify records in equivalence classes smaller than k
-        small_classes = equivalence_classes[equivalence_classes < k].index
-
-        # Convert index to list of tuples if it's a MultiIndex
-        if isinstance(small_classes, pd.MultiIndex):
-            small_classes = list(small_classes)
-        else:
-            # Handle the case where there's only one QI column
-            small_classes = [(c,) for c in small_classes]
-
-        # Find records in small equivalence classes for potential suppression
-        small_class_records = []
-        for small_class in small_classes:
-            mask = pd.Series(True, index=generalized_data.index)
-            for i, col in enumerate(qi_columns):
-                mask &= generalized_data[col] == small_class[i]
-            small_class_records.extend(generalized_data[mask].index.tolist())
-
-        # If no small classes exist, we've achieved k-anonymity
-        if not small_class_records:
-            k_anonymity_achieved = True
+        # Generalize the column with the most distinct values, which splits the data the most
+        distinct = {
+            col: result_data[col].nunique(dropna=False)
+            for col in qi_columns
+            if col in category_groups or levels[col] < max_levels[col]
+        }
+        if not distinct or max(distinct.values()) < 2:
             break
+        col = max(distinct, key=lambda c: distinct[c])
 
-        # If we would need to suppress too many records, increase generalization
-        if len(small_class_records) / len(generalized_data) > suppression_threshold:
-            # Determine which QI attribute to generalize next
-            # Strategy: generalize the attribute with the most small classes
-            qi_small_class_counts = defaultdict(int)
-
-            for small_class in small_classes:
-                for i, col in enumerate(qi_columns):
-                    qi_small_class_counts[col] += 1
-
-            # Find the QI with the most small classes
-            if qi_small_class_counts:
-                next_qi_to_generalize = max(
-                    qi_small_class_counts.items(), key=lambda x: x[1]
-                )[0]
-
-                # Increase generalization level
-                if next_qi_to_generalize in numerical_qi:
-                    current_level = numeric_generalization_levels[next_qi_to_generalize]
-                    if current_level < max_numeric_levels:
-                        numeric_generalization_levels[next_qi_to_generalize] += 1
-                elif next_qi_to_generalize in categorical_qi:
-                    # For categorical, merge least frequent values
-                    col = next_qi_to_generalize
-                    value_counts = anonymized_data[col].value_counts()
-                    least_frequent = value_counts.tail(
-                        max(2, int(len(value_counts) * 0.2))
-                    ).index.tolist()
-
-                    # Update generalization map to merge these values
-                    gen_map = categorical_generalization_levels.get(col, {})
-                    for val in least_frequent:
-                        gen_map[val] = f"GROUP_{iteration}"
-                    categorical_generalization_levels[col] = gen_map
-            else:
-                # If we can't determine which QI to generalize, try generalizing all
-                for col in numerical_qi:
-                    if numeric_generalization_levels[col] < max_numeric_levels:
-                        numeric_generalization_levels[col] += 1
-
-                # Also generalize more categorical values
-                for col in categorical_qi:
-                    value_counts = anonymized_data[col].value_counts()
-                    # Generalize bottom 20% of values
-                    cutoff = int(len(value_counts) * 0.8)
-                    if cutoff > 0:
-                        least_frequent = value_counts.iloc[cutoff:].index.tolist()
-                        gen_map = categorical_generalization_levels.get(col, {})
-                        for val in least_frequent:
-                            gen_map[val] = f"GROUP_{iteration}"
-                        categorical_generalization_levels[col] = gen_map
-
-            # Don't set k_anonymity_achieved flag here - need to verify on next iteration
+        if col in category_groups:
+            # Merge the least frequent groups
+            frequencies = result_data[col].value_counts()
+            rarest = set(frequencies.tail(max(2, int(len(frequencies) * 0.2))).index)
+            category_groups[col] = {
+                value: f"GROUP_{iteration}" if group in rarest else group
+                for value, group in category_groups[col].items()
+            }
+            result_data[col] = generalize(col)
         else:
-            # We can suppress the records and achieve k-anonymity
-            suppressed_indices.update(small_class_records)
-            # Don't set k_anonymity_achieved flag until we verify suppression worked
+            # Skip levels that hardly make a difference
+            while levels[col] < max_levels[col]:
+                levels[col] += 1
+                result_data[col] = generalize(col)
+                if result_data[col].nunique(dropna=False) <= distinct[col] / 2:
+                    break
 
-    # Apply final generalizations and suppressions
-    result_data = anonymized_data.copy()
-
-    # Apply categorical generalizations
-    for col in categorical_qi:
-        if col in categorical_generalization_levels:
-            result_data[col] = (
-                result_data[col]
-                .map(categorical_generalization_levels[col])
-                .fillna("[UNKNOWN]")
-            )
-
-    # Apply numeric generalizations
-    for col in numerical_qi:
-        level = numeric_generalization_levels[col]
-        if level > 0:
-            col_min = result_data[col].min()
-            col_max = result_data[col].max()
-
-            if numeric_generalization_strategy == "equal_width":
-                bin_width = (col_max - col_min) / (10 ** (max_numeric_levels - level))
-                result_data[col] = (
-                    np.floor((result_data[col] - col_min) / bin_width) * bin_width
-                    + col_min
-                )
-            elif numeric_generalization_strategy == "equal_frequency":
-                n_bins = 10 ** (max_numeric_levels - level)
-                bins = np.unique(
-                    np.percentile(
-                        result_data[col].dropna(), np.linspace(0, 100, n_bins + 1)
-                    )
-                )
-                bin_labels = [(bins[i] + bins[i + 1]) / 2 for i in range(len(bins) - 1)]
-
-                result_data[col] = pd.cut(
-                    result_data[col], bins=bins, labels=bin_labels, include_lowest=True
-                )
-
-    # Apply suppressions
-    if suppressed_indices:
+    # Suppress the records that are still in groups that are too small
+    too_small = _group_sizes(result_data, qi_columns) < k
+    if too_small.any():
         # pandas 3 refuses to write text into numeric columns
         result_data[qi_columns] = result_data[qi_columns].astype(object)
-        for idx in suppressed_indices:
-            for col in qi_columns:
-                result_data.loc[idx, col] = "[SUPPRESSED]"
-
-    # Check if the suppressed group has fewer than k members
-    suppressed_mask = (result_data[qi_columns] == "[SUPPRESSED]").all(axis=1)
-    num_suppressed = suppressed_mask.sum()
-    if 0 < num_suppressed < k:
-        # Remove the suppressed records
-        result_data = result_data[~suppressed_mask]
-
-    # Final verification - ensure all equivalence classes have at least k members
-    qi_columns = categorical_qi + numerical_qi
-    final_counts = result_data.groupby(qi_columns).size()
-    small_classes = final_counts[final_counts < k]
-
-    # If we still have small classes, apply additional suppression
-    if not small_classes.empty:
-        result_data[qi_columns] = result_data[qi_columns].astype(object)
-        # Identify records in remaining small classes
-        for small_class_idx, count in small_classes.items():
-            mask = pd.Series(True, index=result_data.index)
-
-            # Handle both MultiIndex and regular Index
-            if isinstance(small_class_idx, tuple):
-                for i, col in enumerate(qi_columns):
-                    if i < len(small_class_idx):  # Ensure index is in bounds
-                        mask &= result_data[col] == small_class_idx[i]
-            else:
-                # Single QI column case
-                mask &= result_data[qi_columns[0]] == small_class_idx
-
-            # Suppress these records
-            for idx in result_data[mask].index:
-                for col in qi_columns:
-                    result_data.loc[idx, col] = "[SUPPRESSED]"
-
-    # After final suppression, check and remove small "[SUPPRESSED]" groups
-    suppressed_mask = (result_data[qi_columns] == "[SUPPRESSED]").all(axis=1)
-    num_suppressed = suppressed_mask.sum()
-    if 0 < num_suppressed < k:
-        result_data = result_data[~suppressed_mask]
-
-    # Final cleanup: remove any remaining groups smaller than k
-    final_counts = result_data.groupby(qi_columns).size()
-    small_classes = final_counts[final_counts < k]
-    if not small_classes.empty:
-        indices_to_remove = []
-        for small_class_idx, count in small_classes.items():
-            mask = pd.Series(True, index=result_data.index)
-            if isinstance(small_class_idx, tuple):
-                for i, col in enumerate(qi_columns):
-                    if i < len(small_class_idx):
-                        mask &= result_data[col] == small_class_idx[i]
-            else:
-                mask &= result_data[qi_columns[0]] == small_class_idx
-            indices_to_remove.extend(result_data[mask].index.tolist())
-        result_data = result_data.drop(indices_to_remove)
+        result_data.loc[too_small, qi_columns] = "[SUPPRESSED]"
+        if too_small.sum() < k:
+            result_data = result_data[~too_small]
 
     return result_data
 
