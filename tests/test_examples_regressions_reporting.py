@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 from matplotlib.axes import Axes
 import pytest
@@ -10,7 +11,8 @@ import pytest
 from conftest import load_unpatched
 
 ComplianceReport = load_unpatched("secureml.compliance").ComplianceReport
-ReportGenerator = load_unpatched("secureml.reporting").ReportGenerator
+reporting = load_unpatched("secureml.reporting")
+ReportGenerator = reporting.ReportGenerator
 
 
 @pytest.fixture
@@ -33,6 +35,28 @@ def test_reports_without_charts(tmp_path, report):
     path = generator.generate_audit_report([], str(tmp_path / "audit.html"), include_charts=False)
     with open(path, encoding="utf-8") as f:
         assert "Total Events: 0" in f.read()
+
+
+def test_default_templates_belong_to_the_package(tmp_path, report, monkeypatch):
+    # They used to be written into the installed package, which can be read-only
+    package = Path(reporting.DEFAULT_TEMPLATES_DIR)
+    assert all((package / name).is_file() for name in reporting.DEFAULT_TEMPLATES)
+
+    def no_copy(*args):
+        raise AssertionError("the package must not be changed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reporting.shutil, "copyfile", no_copy)
+        path = ReportGenerator().generate_compliance_report(report, str(tmp_path / "report.html"))
+    assert "No deletion" in Path(path).read_text(encoding="utf-8")
+
+
+def test_own_templates_are_kept_and_missing_ones_are_copied(tmp_path):
+    (tmp_path / "audit_report.html").write_text("mine", encoding="utf-8")
+    ReportGenerator(templates_dir=str(tmp_path))
+    assert (tmp_path / "audit_report.html").read_text(encoding="utf-8") == "mine"
+    for name in ("compliance_report.html", "report_style.css"):
+        assert (tmp_path / name).read_bytes() == (Path(reporting.DEFAULT_TEMPLATES_DIR) / name).read_bytes()
 
 
 def test_custom_css_is_not_escaped_but_content_is(tmp_path, report):

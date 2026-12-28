@@ -83,8 +83,8 @@ def main():
         log_dir = str(folder / "logs")
         result = check_and_log(log_dir)
 
-        # The default templates are written to templates_dir, where you can adapt them. Without
-        # templates_dir they are written into the installed package.
+        # The default templates are copied to templates_dir, where you can adapt them. Without
+        # templates_dir the ones in the installed package are used.
         generator = ReportGenerator(templates_dir=str(folder / "templates"), custom_css=CSS)
 
         compliance = describe("Compliance report", generator.generate_compliance_report(
