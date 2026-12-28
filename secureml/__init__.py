@@ -5,7 +5,7 @@ This library provides tools for handling sensitive data in AI/ML workflows
 while maintaining compliance with privacy regulations like GDPR, CCPA, HIPAA, and LGPD.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 # Export core functions for easier imports
 from secureml.anonymization import anonymize
